@@ -1,0 +1,230 @@
+diff --git a/zig/kernels/cuda/inkling2/mtp.cu b/zig/kernels/cuda/inkling2/mtp.cu
+index d69ff0743..d6eb7ed82 100644
+--- a/zig/kernels/cuda/inkling2/mtp.cu
++++ b/zig/kernels/cuda/inkling2/mtp.cu
+@@ -1608,6 +1608,7 @@ __device__ __forceinline__ void q4_tc_body(const uint16_t* __restrict__ x, int l
+                 acc[m][i][2] += f[2] * s0;
+                 acc[m][i][3] += f[3] * s1;
+             }
++            __syncwarp();
+         }
+     }
+ #pragma unroll
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 07110550a..31f9efd3b 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1480,7 +1480,7 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(96) tf_ink2_mix
+         float x[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+         if (act) {
+             if (j < a.n_blocks) {
+-                const uint4 u = __ldg(reinterpret_cast<const uint4*>(a.blocks[j] + row * 4608 + c0));
++                const uint4 u = *reinterpret_cast<const uint4*>(a.blocks[j] + row * 4608 + c0);
+                 sx_u4[j][tid] = u;
+                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+@@ -1489,7 +1489,7 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(96) tf_ink2_mix
+                 x[0] = f0.x; x[1] = f0.y; x[2] = f1.x; x[3] = f1.y;
+                 x[4] = f2.x; x[5] = f2.y; x[6] = f3.x; x[7] = f3.y;
+             } else if (a.partial_bf16) {
+-                const uint4 u = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(a.partial) + row * 4608 + c0));
++                const uint4 u = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(a.partial) + row * 4608 + c0);
+                 sx_u4[j][tid] = u;
+                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+@@ -1499,7 +1499,7 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(96) tf_ink2_mix
+                 x[4] = f2.x; x[5] = f2.y; x[6] = f3.x; x[7] = f3.y;
+             } else {
+                 const float4* pp = reinterpret_cast<const float4*>(static_cast<const float*>(a.partial) + row * 4608 + c0);
+-                const float4 p0 = __ldg(pp), p1 = __ldg(pp + 1);
++                const float4 p0 = pp[0], p1 = pp[1];
+                 x[0] = p0.x; x[1] = p0.y; x[2] = p0.z; x[3] = p0.w;
+                 x[4] = p1.x; x[5] = p1.y; x[6] = p1.z; x[7] = p1.w;
+ #pragma unroll
+@@ -1721,7 +1721,7 @@ union Q8TcSmem {
+ };
+ 
+ template <bool OUT_BF16, bool CAP = false, bool TOP1 = false, int MT = 1>
+-__device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
++__device__ __forceinline__ void q8TcCore(const uint16_t* x, const int8_t* __restrict__ W,
+                                          const float* __restrict__ scale, void* __restrict__ out,
+                                          int rows, int J, int C, int c0, Q8TcSmem<MT>& sh,
+                                          float cap = 0.0f, int real = 0, uint32_t base = 0u,
+@@ -1787,6 +1787,7 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+                     q8_mma16816(f[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+                 }
+             }
++            __syncwarp();
+             const float s0 = __shfl_sync(0xffffffffu, s, (2 * t) << 2);
+             const float s1 = __shfl_sync(0xffffffffu, s, (2 * t + 1) << 2);
+ #pragma unroll
+@@ -1854,7 +1855,7 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+ }
+ }  // namespace
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16(const uint16_t* __restrict__ x,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16(const uint16_t* x,
+                                                                      const int8_t* __restrict__ W,
+                                                                      const float* __restrict__ scale,
+                                                                      void* __restrict__ out,
+@@ -1864,7 +1865,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16(const uint1
+     q8TcCore<true, false, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16_m2(const uint16_t* __restrict__ x,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16_m2(const uint16_t* x,
+                                                                         const int8_t* __restrict__ W,
+                                                                         const float* __restrict__ scale,
+                                                                         void* __restrict__ out,
+@@ -1874,7 +1875,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16_m2(const ui
+     q8TcCore<true, false, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32(const uint16_t* __restrict__ x,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32(const uint16_t* x,
+                                                                     const int8_t* __restrict__ W,
+                                                                     const float* __restrict__ scale,
+                                                                     void* __restrict__ out,
+@@ -1884,7 +1885,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32(const uint16
+     q8TcCore<false, false, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_m2(const uint16_t* __restrict__ x,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_m2(const uint16_t* x,
+                                                                        const int8_t* __restrict__ W,
+                                                                        const float* __restrict__ scale,
+                                                                        void* __restrict__ out,
+@@ -1894,7 +1895,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_m2(const uin
+     q8TcCore<false, false, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const uint16_t* __restrict__ x,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const uint16_t* x,
+                                                                         const int8_t* __restrict__ W,
+                                                                         const float* __restrict__ scale,
+                                                                         void* __restrict__ out,
+@@ -1904,7 +1905,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap(const ui
+     q8TcCore<false, true, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
+ }
+ 
+-extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_m2(const uint16_t* __restrict__ x,
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_m2(const uint16_t* x,
+                                                                            const int8_t* __restrict__ W,
+                                                                            const float* __restrict__ scale,
+                                                                            void* __restrict__ out,
+@@ -1915,7 +1916,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_m2(const
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap(
+-    const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
++    const uint16_t* x, const int8_t* __restrict__ W, const float* __restrict__ scale,
+     float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
+     float cap) {
+     __shared__ __align__(16) Q8TcSmem<1> sh;
+@@ -1925,7 +1926,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap_m2(
+-    const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
++    const uint16_t* x, const int8_t* __restrict__ W, const float* __restrict__ scale,
+     float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
+     float cap) {
+     __shared__ __align__(16) Q8TcSmem<2> sh;
+@@ -2007,7 +2008,7 @@ __device__ __forceinline__ uint32_t u4x2_raw_to_bf16x2(uint32_t byte) {
+ }
+ 
+ template <bool OUT_BF16, int MT = 1>
+-__device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, const uint8_t* __restrict__ W,
++__device__ __forceinline__ void q4a32TcCore(const uint16_t* x, const uint8_t* __restrict__ W,
+                                             const uint32_t* __restrict__ ms, void* __restrict__ out,
+                                             int rows, int J, int C, int c0, Q8TcSmem<MT>& sh) {
+     // Exact-FP32-scale Q4A32 Tensor Core GEMM for all rows in 1..32:
+@@ -2070,7 +2071,6 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
+             const uint32_t raw_ms = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
+             uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
+             dst[t] = u;
+-            sh.wsh[warp][g][16 + t] = raw_ms;
+             __syncwarp();
+             const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh[warp][g]);
+ #pragma unroll
+@@ -2088,8 +2088,8 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
+                         q8_mma16816(d[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
+                     }
+                 }
+-                const uint32_t ms0 = sh.wsh[warp][2 * t][16 + g32];
+-                const uint32_t ms1 = sh.wsh[warp][2 * t + 1][16 + g32];
++                const uint32_t ms0 = __shfl_sync(0xffffffffu, raw_ms, ((2 * t) << 2) | g32);
++                const uint32_t ms1 = __shfl_sync(0xffffffffu, raw_ms, ((2 * t + 1) << 2) | g32);
+                 const float2 ls0 = __half22float2(*reinterpret_cast<const __half2*>(&ms0));
+                 const float2 ls1 = __half22float2(*reinterpret_cast<const __half2*>(&ms1));
+ #pragma unroll
+@@ -2100,6 +2100,7 @@ __device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, cons
+                     acc[m][i][3] = fmaf(ls1.x, xsum1[m][g32], fmaf(ls1.y, d[m][3], acc[m][i][3]));
+                 }
+             }
++            __syncwarp();
+         }
+     }
+ 
+@@ -2174,7 +2175,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_m2(const Q8S
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_bf16(
+-    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    const uint16_t* x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
+     void* __restrict__ out, int rows, int J, int C) {
+     __shared__ __align__(16) Q8TcSmem<1> sh;
+     tf_pdl::enter();
+@@ -2182,7 +2183,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_bf16(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_bf16_m2(
+-    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    const uint16_t* x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
+     void* __restrict__ out, int rows, int J, int C) {
+     __shared__ __align__(16) Q8TcSmem<2> sh;
+     tf_pdl::enter();
+@@ -2190,7 +2191,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_bf16_m2(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_f32(
+-    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    const uint16_t* x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
+     void* __restrict__ out, int rows, int J, int C) {
+     __shared__ __align__(16) Q8TcSmem<1> sh;
+     tf_pdl::enter();
+@@ -2198,7 +2199,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_f32(
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_f32_m2(
+-    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    const uint16_t* x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
+     void* __restrict__ out, int rows, int J, int C) {
+     __shared__ __align__(16) Q8TcSmem<2> sh;
+     tf_pdl::enter();
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index e9495ecbe..d8ff3f2c3 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -240,17 +240,17 @@ pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, rows: usize, table: u6
+     try go(k.embed, s, .{ .x = @intCast(rows) }, 256, &a);
+ }
+ 
+-/// ops.cu's kMixCl (CTAs in tf_ink2_mix_cl's cluster) and the most rows it takes.
++/// ops.cu's kMixCl (CTAs in tf_ink2_mix_cl's cluster) and the most rows it takes (all 1..32 decode/verify rows).
+ const mix_cl_ctas = 8;
+-const mix_cl_rows = 12;
++const mix_cl_rows = 32;
+ 
+ /// ops.cu's MixPre: where tf_ink2_mix_rows_pre finds completed block j's rr and scores (row r at p[j] + r * stride[j]:
+ /// rr, then the scores; this mix's first query at 1 + slot[j]).
+ pub const MixPre = extern struct { p: [max_blocks]u64 = @splat(0), stride: [max_blocks]i32 = @splat(0), slot: [max_blocks]i32 = @splat(0) };
+ 
+-/// Rows of a mix that take tf_ink2_mix_rows (and so may take tf_ink2_mix_rows_pre): more than tf_ink2_mix's 16.
++/// Rows of a mix that take tf_ink2_mix_rows (and so may take tf_ink2_mix_rows_pre): past the 1..32 decode/verify band.
+ pub fn wideMix(rows: usize) bool {
+-    return rows > 16;
++    return rows > mix_cl_rows;
+ }
+ 
+ /// A completed block's rr and its `nqs` later mix scores for `rows` rows into `out` (fp32 [rows][1 + nqs]); `qs`: a

@@ -1,0 +1,831 @@
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index bf7e948f7..b92f99390 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -5,7 +5,7 @@
+ 
+ namespace {
+ 
+-constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 3, C_HCA = 4, C_PEER = 5;  // ctrl words (C_NBYTES + slot)
++constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 5, C_HCA = 6, C_PEER = 7;  // ctrl words (C_NBYTES + slot, slots = 4)
+ constexpr int FLAG_STRIDE = 128;
+ // counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
+ constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
+@@ -57,7 +57,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     uint32_t* tail = counters + 2 + K_CLASSES + klass;
+     if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+     const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
+-    const uint32_t slot = seq & 1u;
++    const uint32_t slot = seq & 3u;
+     const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+ 
+     uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);  // 1. stage
+@@ -177,7 +177,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+     uint32_t* tail = counters + 2 + K_CLASSES + klass;
+     if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+     const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
+-    const uint32_t slot = seq & 1u;
++    const uint32_t slot = seq & 3u;
+     const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+ 
+     uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+@@ -231,7 +231,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+     uint32_t* tail = counters + 2 + K_CLASSES + klass;
+     if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+     const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
+-    const uint32_t slot = seq & 1u;
++    const uint32_t slot = seq & 3u;
+     const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+ 
+     uint4* mine = reinterpret_cast<uint4*>(send + (long long)slot * slot_bytes);
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 01022ecc5..2c5413613 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -101,6 +101,7 @@ pub const Gather = struct {
+     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
+     peer_rkey: [max_peers][verbs.max_hcas]u32 = @splat(@splat(0)), // by peerIndex, then stripe
+     plan: roce_pairs.Plan = .{}, // the HCA pair under each stripe to each peer, one rule on every rank (roce_pairs.zig)
++    ring: ?roce_pairs.Ring = null, // non-null on a 4-node switchless ring (2-hop zero-copy relay for `far`)
+     last_seq: u32 = 0,
+     running: std.atomic.Value(bool) = .init(false),
+     failed: std.atomic.Value(bool) = .init(false),
+@@ -109,7 +110,9 @@ pub const Gather = struct {
+     gathers: u64 = 0,
+ 
+     /// Every rank's exchange, or null on every rank (a rank with no RDMA path to a peer fails the probe).
+-    pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: *const tp_group.Group, s: Stream, want: bool, max_bytes: usize) !?*Gather {
++    /// Sets `ring_out` whenever a 4-node switchless ring is detected from HCA GIDs, even if RoCE is off or fails init.
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, group: *const tp_group.Group, s: Stream, want: bool, max_bytes: usize, ring_out: *bool) !?*Gather {
++        ring_out.* = false;
+         if (group.world < 2) return error.PeerRefused;
+         if (group.world > max_world) {
+             std.log.err("RoCE all-gather: {d} ranks; this path carries at most {d}", .{ group.world, max_world });
+@@ -124,13 +127,22 @@ pub const Gather = struct {
+             };
+             break :blk true;
+         };
+-        if (ok) g.blob(&mine);
++        if (ok) {
++            g.blob(&mine);
++        } else if (group.world == 4) {
++            // Probe physical HCA IPv4 GIDs from sysfs so switchless ring topology is still detected
++            // when TF_ROCE=0 or RoCE setup fails (preventing non-neighbor P2P ncclSend/ncclRecv).
++            mine.n_hca = verbs.probeGids(io, gpa, &mine.gid);
++        }
+         var blobs: [max_world]Blob = undefined;
+         const all = exchange(Blob, group, d, s, mine, &blobs) catch |e| {
+             if (ok) g.teardown();
+             gpa.destroy(g);
+             return e;
+         };
++        if (group.world == 4) {
++            ring_out.* = roce_pairs.topology(all, group.rank).ring != null;
++        }
+         var every = ok;
+         var caps: [max_world]u64 = undefined;
+         for (all, 0..) |b, r| {
+@@ -186,7 +198,11 @@ pub const Gather = struct {
+             gpa.destroy(g);
+             return e;
+         };
+-        std.log.info("RoCE all-gather: {d} ranks, {d} HCA(s), {d} stripe(s) a peer, shards up to {d} KiB by RDMA writes", .{ g.world, g.n_hca, g.plan.stripes, g.max_bytes >> 10 });
++        if (g.ring) |rg| {
++            std.log.info("RoCE all-gather (switchless ring): {d} ranks, {d} HCA(s), {d} stripe(s) a peer, cw={d} ccw={d} far={d}, shards up to {d} KiB by 2-hop RDMA writes", .{ g.world, g.n_hca, g.plan.stripes, rg.cw, rg.ccw, rg.far, g.max_bytes >> 10 });
++        } else {
++            std.log.info("RoCE all-gather: {d} ranks, {d} HCA(s), {d} stripe(s) a peer, shards up to {d} KiB by RDMA writes", .{ g.world, g.n_hca, g.plan.stripes, g.max_bytes >> 10 });
++        }
+         return g;
+     }
+ 
+@@ -294,13 +310,16 @@ pub const Gather = struct {
+ 
+     /// Every stripe's queue pair to its peer's (the one that peer opened toward this rank on its end of the pair).
+     fn connect(g: *Gather, all: []const Blob) !void {
+-        g.plan = roce_pairs.agreed(all, g.rank);
++        const topo = roce_pairs.topology(all, g.rank);
++        g.plan = topo.plan;
++        g.ring = topo.ring;
+         for (0..g.world) |r| if (r != g.rank) {
+             const p = peerIndex(g.rank, r);
+             const me = peerIndex(r, g.rank); // this rank's number in that peer's list
+             const peer = &all[r];
+             g.peer_addr[p] = peer.addr;
+-            for (g.plan.pairs[r].mine[0..g.plan.stripes], g.plan.pairs[r].theirs[0..g.plan.stripes], 0..) |h, t, s| {
++            const n_stripes = g.plan.pairs[r].n;
++            for (g.plan.pairs[r].mine[0..n_stripes], g.plan.pairs[r].theirs[0..n_stripes], 0..) |h, t, s| {
+                 const x = &g.hcas[h];
+                 g.peer_rkey[p][s] = peer.rkey[t];
+                 var rtr: verbs.QpAttr = .{ .qp_state = verbs.qps_rtr, .path_mtu = @min(peer.mtu[t], x.mtu), .dest_qp_num = peer.qpn[t][me], .max_dest_rd_atomic = 1, .min_rnr_timer = 12, .ah_attr = .{ .is_global = 1, .dlid = peer.lid[t], .port_num = port_num, .grh = .{ .dgid = peer.gid[t], .sgid_index = @intCast(x.gid_index), .hop_limit = 64 } } };
+@@ -317,14 +336,14 @@ pub const Gather = struct {
+         };
+     }
+ 
+-    /// The connect probe: this rank's token written into each peer's ctrl on every stripe, then each completion.
++    /// The connect probe: this rank's token written into each direct peer's ctrl on every stripe, then each completion.
+     fn probe(g: *Gather) !void {
+         const c = g.ctrl();
+         var token: u32 = @as(u32, g.rank) + 1;
+-        for (0..g.world) |r| if (r != g.rank) {
++        for (0..g.world) |r| if (r != g.rank and g.plan.pairs[r].n > 0) {
+             const p = peerIndex(g.rank, r);
+             const me = peerIndex(r, g.rank);
+-            for (0..g.plan.stripes) |s| {
++            for (0..g.plan.pairs[r].n) |s| {
+                 const x = &g.hcas[g.plan.pairs[r].mine[s]];
+                 var sge: verbs.Sge = .{ .addr = @intFromPtr(&token), .length = 4, .lkey = 0 };
+                 var wr: verbs.SendWr = .{ .wr_id = r, .sg_list = &sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = g.peer_addr[p] + g.layout.ctrl + 4 * (layout.c_probe + me * verbs.max_hcas + s), .rkey = g.peer_rkey[p][s] };
+@@ -346,9 +365,9 @@ pub const Gather = struct {
+             }
+             var missing: ?usize = null;
+             var missing_hca: usize = 0;
+-            for (0..g.world) |r| if (r != g.rank) {
++            for (0..g.world) |r| if (r != g.rank and g.plan.pairs[r].n > 0) {
+                 const p = peerIndex(g.rank, r);
+-                for (0..g.plan.stripes) |s| if (@atomicLoad(u32, &c[layout.c_probe + p * verbs.max_hcas + s], .acquire) != r + 1) {
++                for (0..g.plan.pairs[r].n) |s| if (@atomicLoad(u32, &c[layout.c_probe + p * verbs.max_hcas + s], .acquire) != r + 1) {
+                     missing = r;
+                     missing_hca = g.plan.pairs[r].mine[s];
+                 };
+@@ -387,17 +406,17 @@ pub const Gather = struct {
+         }
+     }
+ 
+-    /// One sequence's shard to every peer: a stripe at a time, then its flag on the same queue pair, so it lands after.
++    /// One sequence's shard to every direct peer: a stripe at a time, then its 12-byte inline flag {seq, nbytes, seq}.
+     fn post(g: *Gather, seq: u32, nbytes: u32) !void {
+         if (nbytes == 0 or nbytes % 16 != 0 or nbytes > g.layout.slot_bytes) {
+             g.fail("bad shard size {d} at seq {d}", .{ nbytes, seq });
+             return error.ProxyFailed;
+         }
+-        const slot: usize = seq & 1;
++        const slot: usize = seq & (slots - 1);
+         const peers: u32 = @as(u32, g.world) - 1;
+         const base = @intFromPtr(g.region.bytes.ptr);
+         const packs = nbytes / 16;
+-        var seq_copy: u32 = seq;
++        const flag_payload: [3]u32 = .{ seq, nbytes, seq };
+         var offset: u64 = 0;
+         for (0..g.plan.stripes) |s| {
+             for (0..g.n_hca) |h| if (roce_pairs.uses(&g.plan, s, h)) while (g.hcas[h].outstanding + peers > send_depth / 4) {
+@@ -407,11 +426,11 @@ pub const Gather = struct {
+             var n = packs / g.plan.stripes;
+             if (s < packs % g.plan.stripes) n += 1;
+             const bytes: u32 = n * 16;
+-            for (0..g.world) |r| if (r != g.rank) {
++            for (0..g.world) |r| if (r != g.rank and s < g.plan.pairs[r].n) {
+                 const p = peerIndex(g.rank, r);
+                 const me = peerIndex(r, g.rank);
+                 const x = &g.hcas[g.plan.pairs[r].mine[s]];
+-                var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
++                var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&flag_payload), .length = 12, .lkey = 0 };
+                 var flag: verbs.SendWr = .{ .wr_id = r, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = g.peer_addr[p] + g.layout.flagAt(slot, me, s, g.plan.stripes), .rkey = g.peer_rkey[p][s] };
+                 var data_sge: verbs.Sge = .{ .addr = base + g.layout.send + slot * g.layout.slot_bytes + offset, .length = bytes, .lkey = x.mr.?.lkey };
+                 var data: verbs.SendWr = .{ .wr_id = r, .next = &flag, .sg_list = &data_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .remote_addr = g.peer_addr[p] + g.layout.recvAt(slot, me) + offset, .rkey = g.peer_rkey[p][s] };
+@@ -429,41 +448,124 @@ pub const Gather = struct {
+         for (0..g.n_hca) |h| try g.drain(h);
+     }
+ 
+-    /// The proxy: spins on the doorbell and posts each sequence in order (a missed one from its slot's size).
++    /// Zero-copy relay of stripe `st` of `src`'s shard (already landed in our recv slot) to `dst` (where `src` is `dst`'s far peer).
++    fn postRelay(g: *Gather, seq: u32, nbytes: u32, src: u8, dst: u8, st: usize) !void {
++        if (nbytes == 0 or nbytes % 16 != 0 or nbytes > g.layout.slot_bytes) {
++            g.fail("bad relay shard size {d} at seq {d} from rank {d}", .{ nbytes, seq, src });
++            return error.ProxyFailed;
++        }
++        const slot: usize = seq & (slots - 1);
++        const dst_p = peerIndex(g.rank, dst);
++        const src_p = peerIndex(g.rank, src);
++        const src_at_dst = peerIndex(dst, src);
++        const h = g.plan.pairs[dst].mine[st];
++        const x = &g.hcas[h];
++        while (x.outstanding + 2 > send_depth / 4) {
++            try g.drain(h);
++            if (!g.running.load(.monotonic)) return error.ProxyFailed;
++        }
++        const packs = nbytes / 16;
++        const base_packs = packs / g.plan.stripes;
++        const rem = packs % g.plan.stripes;
++        const n = base_packs + @intFromBool(st < rem);
++        const bytes: u32 = n * 16;
++        const offset: u64 = (@as(u64, st) * base_packs + @min(@as(u64, st), rem)) * 16;
++        const base = @intFromPtr(g.region.bytes.ptr);
++        const flag_payload: [3]u32 = .{ seq, nbytes, seq };
++        var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&flag_payload), .length = 12, .lkey = 0 };
++        var flag: verbs.SendWr = .{
++            .wr_id = dst,
++            .sg_list = &flag_sge,
++            .num_sge = 1,
++            .opcode = verbs.wr_rdma_write,
++            .send_flags = verbs.send_signaled | verbs.send_inline,
++            .remote_addr = g.peer_addr[dst_p] + g.layout.flagAt(slot, src_at_dst, st, g.plan.stripes),
++            .rkey = g.peer_rkey[dst_p][st],
++        };
++        var data_sge: verbs.Sge = .{
++            .addr = base + g.layout.recvAt(slot, src_p) + offset,
++            .length = bytes,
++            .lkey = x.mr.?.lkey,
++        };
++        var data: verbs.SendWr = .{
++            .wr_id = dst,
++            .next = &flag,
++            .sg_list = &data_sge,
++            .num_sge = 1,
++            .opcode = verbs.wr_rdma_write,
++            .remote_addr = g.peer_addr[dst_p] + g.layout.recvAt(slot, src_at_dst) + offset,
++            .rkey = g.peer_rkey[dst_p][st],
++        };
++        var bad: ?*verbs.SendWr = null;
++        const first: *verbs.SendWr = if (bytes != 0) &data else &flag;
++        const rc = verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[dst_p].?, first, &bad);
++        if (rc != 0) {
++            g.fail("ibv_post_send (relay rank {d} -> rank {d} stripe {d}): {d}", .{ src, dst, st, rc });
++            return error.ProxyFailed;
++        }
++        x.outstanding += 1;
++        try g.drain(h);
++    }
++
++    /// The proxy: spins on the doorbell (and on a 4-node ring, on direct neighbors' stripe flags for 2-hop zero-copy relay).
+     fn proxy(g: *Gather) void {
+         pinProxy();
+         const c = g.ctrl();
+         var idle: u64 = 0;
++        var relay_seq: [verbs.max_hcas]u32 = @splat(0);
+         while (g.running.load(.monotonic)) {
++            var did_work = false;
+             const seq = @atomicLoad(u32, &c[layout.c_seq], .acquire);
+-            if (seq == g.last_seq) {
+-                idle += 1;
+-                if (idle % 64 == 0) for (0..g.n_hca) |h| g.drain(h) catch {
++            if (seq != g.last_seq) {
++                did_work = true;
++                var pending = seq -% g.last_seq;
++                if (pending > slots) {
++                    g.fail("the doorbell skipped {d} sequences (last {d}, now {d})", .{ pending, g.last_seq, seq });
+                     g.failed.store(true, .release);
+                     return;
+-                };
+-                if (idle >= idle_spins) nap.pause();
+-                continue;
++                }
++                var s = g.last_seq +% 1;
++                while (pending > 0) : ({
++                    s +%= 1;
++                    pending -= 1;
++                }) {
++                    const nbytes = @atomicLoad(u32, &c[layout.c_nbytes + (s & (slots - 1))], .acquire);
++                    g.post(s, nbytes) catch {
++                        g.failed.store(true, .release);
++                        return;
++                    };
++                    g.last_seq = s;
++                }
+             }
+-            idle = 0;
+-            // a rank's next gather can ring before this thread saw the last one; peers stay within a slot's distance
+-            var pending = seq -% g.last_seq;
+-            if (pending > slots) {
+-                g.fail("the doorbell skipped {d} sequences (last {d}, now {d})", .{ pending, g.last_seq, seq });
+-                g.failed.store(true, .release);
+-                return;
++            if (g.ring) |rg| {
++                for (0..g.plan.stripes) |st| {
++                    const src: u8 = if (st % 2 == 0) rg.ccw else rg.cw;
++                    const dst: u8 = if (st % 2 == 0) rg.cw else rg.ccw;
++                    const src_p = peerIndex(g.rank, src);
++                    while (true) {
++                        const next_s = relay_seq[st] +% 1;
++                        const slot = next_s & (slots - 1);
++                        const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.flagAt(slot, src_p, st, g.plan.stripes)));
++                        if (@atomicLoad(u32, &fptr[2], .acquire) != next_s) break;
++                        const f_nbytes = @atomicLoad(u32, &fptr[1], .monotonic);
++                        g.postRelay(next_s, f_nbytes, src, dst, st) catch {
++                            g.failed.store(true, .release);
++                            return;
++                        };
++                        relay_seq[st] = next_s;
++                        did_work = true;
++                    }
++                }
+             }
+-            var s = g.last_seq +% 1;
+-            while (pending > 0) : ({
+-                s +%= 1;
+-                pending -= 1;
+-            }) {
+-                const nbytes = @atomicLoad(u32, &c[layout.c_nbytes + (s & 1)], .acquire);
+-                g.post(s, nbytes) catch {
++            if (!did_work) {
++                idle += 1;
++                if (idle % 64 == 0) for (0..g.n_hca) |h| g.drain(h) catch {
+                     g.failed.store(true, .release);
+                     return;
+                 };
+-                g.last_seq = s;
++                if (idle >= idle_spins) nap.pause();
++            } else {
++                idle = 0;
+             }
+         }
+     }
+@@ -612,10 +714,10 @@ test "RoCE gather: two ranks keep the two-rank region, byte for byte" {
+         try std.testing.expectEqual(slots * s, l.flags);
+         try std.testing.expectEqual(slots * s + slots * verbs.max_hcas * flag_stride, l.send);
+         try std.testing.expectEqual(l.send + slots * s, l.ctrl);
+-        try std.testing.expectEqual(l.ctrl + flag_stride, l.total);
++        try std.testing.expectEqual(l.ctrl + layout.ctrl_bytes, l.total);
+         for (0..slots) |slot| {
+             try std.testing.expectEqual(slot * s, l.recvAt(slot, 0));
+-            for (0..verbs.max_hcas) |h| try std.testing.expectEqual(l.flags + (slot * 2 + h) * flag_stride, l.flagAt(slot, 0, h, 2));
++            for (0..2) |h| try std.testing.expectEqual(l.flags + (slot * 2 + h) * flag_stride, l.flagAt(slot, 0, h, 2));
+         }
+     }
+ }
+diff --git a/zig/src/cuda/roce_layout.zig b/zig/src/cuda/roce_layout.zig
+index 62aa08411..06450db74 100644
+--- a/zig/src/cuda/roce_layout.zig
++++ b/zig/src/cuda/roce_layout.zig
+@@ -3,8 +3,9 @@ const std = @import("std");
+ const verbs = @import("roce_verbs.zig");
+ 
+ pub const max_world = 8; // ranks a group may have on this path (GB10 kits are 2 or 4)
+-pub const slots = 2;
++pub const slots = 4;
+ pub const flag_stride = 128;
++pub const ctrl_bytes = 256; // 64 u32 words: fits c_probe for max_world * max_hcas
+ 
+ /// A rank's peers in rank order, without itself: rank `peer` is this rank's peer number `peerIndex`.
+ pub fn peerIndex(rank: usize, peer: usize) usize {
+@@ -38,7 +39,7 @@ pub const Layout = struct {
+         const flags = slots * peers * s;
+         const send = flags + slots * peers * verbs.max_hcas * flag_stride;
+         const ctrl = send + slots * s;
+-        return .{ .slot_bytes = s, .peers = peers, .recv = 0, .flags = flags, .send = send, .ctrl = ctrl, .total = ctrl + flag_stride };
++        return .{ .slot_bytes = s, .peers = peers, .recv = 0, .flags = flags, .send = send, .ctrl = ctrl, .total = ctrl + ctrl_bytes };
+     }
+ 
+     /// Where peer number `p`'s shard of slot `slot` lands.
+@@ -51,16 +52,17 @@ pub const Layout = struct {
+         return l.flags + ((slot * l.peers + p) * stripes + s) * flag_stride;
+     }
+ };
+-// ctrl words (32 of them in flag_stride bytes)
++// ctrl words (64 of them in ctrl_bytes bytes)
+ pub const c_seq = 0;
+-pub const c_nbytes = 1; // + slot
+-pub const c_error = 3;
+-pub const c_hca = 4;
+-pub const c_peer = 5; // the rank whose stripe a timed-out wait missed
++pub const c_nbytes = 1; // + slot (slots = 4 -> words 1..4)
++pub const c_error = 5;
++pub const c_hca = 6;
++pub const c_peer = 7; // the rank whose stripe a timed-out wait missed
+ pub const c_probe = 8; // + peer * verbs.max_hcas + stripe: the connect probe's token (rank + 1) from that peer's stripe
+ 
+ comptime {
+-    std.debug.assert(c_probe + (max_world - 1) * verbs.max_hcas <= flag_stride / 4);
++    std.debug.assert(c_nbytes + slots <= c_error);
++    std.debug.assert(c_probe + (max_world - 1) * verbs.max_hcas <= ctrl_bytes / 4);
+ }
+ 
+ test "RoCE gather: a mesh reaches every rank, a ring of four leaves the far rank out, two on a cable are neighbours" {
+diff --git a/zig/src/cuda/roce_pairs.zig b/zig/src/cuda/roce_pairs.zig
+index bff9a62a7..c9266ea48 100644
+--- a/zig/src/cuda/roce_pairs.zig
++++ b/zig/src/cuda/roce_pairs.zig
+@@ -16,18 +16,122 @@ const sameNet = pair_rule.sameNet;
+ /// Every peer's pairs by rank (this rank's unused), each peer with `stripes` of them: the kernel's flags a peer.
+ pub const Plan = rule.Plan;
+ 
++/// A four-rank switchless ring: direct /24 cables to `cw` and `ccw`, and 2-hop relay to `far` via both neighbors.
++pub const Ring = struct {
++    cw: u8,
++    ccw: u8,
++    far: u8,
++};
++
++pub const Topology = struct {
++    plan: Plan,
++    ring: ?Ring = null,
++};
++
+ /// Whether stripe `s` leaves on our HCA `h` toward any peer (`post` makes room on that HCA first).
+ pub fn uses(p: *const Plan, s: usize, h: usize) bool {
+     for (p.pairs) |pp| if (s < pp.n and pp.mine[s] == h) return true;
+     return false;
+ }
+ 
++/// Every rank's topology from every rank's GIDs: direct /24 mesh if all reach all, else 4-node switchless ring, else same-numbered.
++pub fn topology(all: anytype, me: usize) Topology {
++    const direct_ok = blk: {
++        for (0..all.len) |r| _ = planOf(all, r) catch break :blk false;
++        break :blk true;
++    };
++    if (direct_ok) return .{ .plan = planOf(all, me) catch unreachable, .ring = null };
++    if (ringTopology(all, me)) |rt| return rt else |_| {}
++    return .{ .plan = sameNumbered(all.len, me, all[me].n_hca), .ring = null };
++}
++
+ /// Every rank's plan from every rank's GIDs: the /24 pairs when they hold on every rank, else the same-numbered HCAs.
+ pub fn agreed(all: anytype, me: usize) Plan {
+     for (0..all.len) |r| _ = planOf(all, r) catch return sameNumbered(all.len, me, all[me].n_hca);
+     return planOf(all, me) catch unreachable;
+ }
+ 
++/// Detect a 4-node switchless ring (2 direct /24 neighbors per rank, 1 opposite far peer) with canonical orientation.
++fn ringTopology(all: anytype, me: usize) error{BadRecord}!Topology {
++    if (all.len != 4) return error.BadRecord;
++    const n_hca = all[0].n_hca;
++    if (n_hca == 0 or n_hca > max_hcas or n_hca % 2 != 0) return error.BadRecord;
++    const stripes = n_hca / 2;
++    for (all) |*b| {
++        if (b.n_hca != n_hca) return error.BadRecord;
++        for (b.gid[0..n_hca]) |g| if (!v4(g)) return error.BadRecord;
++    }
++    var adj: [4][4]Pairs = @splat(@splat(.{}));
++    var far_of: [4]usize = @splat(99);
++    var deg: [4]usize = @splat(0);
++    for (0..4) |a| {
++        var used: [max_hcas]bool = @splat(false);
++        for (0..4) |b| if (a != b) {
++            const pp = pairsOf(all[a].gid[0..n_hca], all[b].gid[0..n_hca]);
++            adj[a][b] = pp;
++            if (pp.n == stripes) {
++                deg[a] += 1;
++                for (pp.mine[0..pp.n]) |h| used[h] = true;
++            } else if (pp.n == 0) {
++                far_of[a] = b;
++            } else {
++                return error.BadRecord;
++            }
++        };
++        if (deg[a] != 2 or far_of[a] >= 4) return error.BadRecord;
++        for (used[0..n_hca]) |u| if (!u) return error.BadRecord;
++    }
++    for (0..4) |a| {
++        if (far_of[far_of[a]] != a) return error.BadRecord;
++        for (0..4) |b| if (a != b) {
++            if (adj[a][b].n != adj[b][a].n) return error.BadRecord;
++            for (0..adj[a][b].n) |s| {
++                var matched = false;
++                for (0..adj[b][a].n) |k| {
++                    if (adj[b][a].mine[k] == adj[a][b].theirs[s] and adj[b][a].theirs[k] == adj[a][b].mine[s]) {
++                        matched = true;
++                        break;
++                    }
++                }
++                if (!matched) return error.BadRecord;
++            }
++        };
++    }
++    var n0: usize = 99;
++    var n1: usize = 99;
++    for (1..4) |b| if (adj[0][b].n == stripes) {
++        if (n0 == 99) n0 = b else n1 = b;
++    };
++    if (n0 == 99 or n1 == 99) return error.BadRecord;
++    const ring_order = [4]usize{ 0, n0, far_of[0], n1 };
++    if (adj[ring_order[1]][ring_order[2]].n != stripes or adj[ring_order[3]][ring_order[2]].n != stripes) return error.BadRecord;
++    var pos: usize = 0;
++    for (ring_order, 0..) |r, idx| if (r == me) {
++        pos = idx;
++    };
++    const cw = ring_order[(pos + 1) % 4];
++    const far = ring_order[(pos + 2) % 4];
++    const ccw = ring_order[(pos + 3) % 4];
++
++    var out: Plan = .{ .stripes = stripes };
++    for ([_]usize{ cw, ccw }) |nbr| {
++        if (me < nbr) {
++            out.pairs[nbr] = adj[me][nbr];
++        } else {
++            const ref = adj[nbr][me];
++            out.pairs[nbr].n = ref.n;
++            for (0..ref.n) |s| {
++                out.pairs[nbr].mine[s] = ref.theirs[s];
++                out.pairs[nbr].theirs[s] = ref.mine[s];
++            }
++        }
++    }
++    return .{
++        .plan = out,
++        .ring = .{ .cw = @intCast(cw), .ccw = @intCast(ccw), .far = @intCast(far) },
++    };
++}
++
+ /// Rank `me`'s /24 plan from `all[r].gid[0..all[r].n_hca]`; refused unless every GID is IPv4 (RoCE v2) and it holds.
+ fn planOf(all: anytype, me: usize) error{BadRecord}!Plan {
+     if (all.len > max_world) return error.BadRecord;
+@@ -61,32 +165,40 @@ pub fn sameNumbered(world: usize, me: usize, n_hca: u32) Plan {
+ const t = std.testing;
+ 
+ /// What a rank's record brings to the plan (`roce.zig`'s Blob carries the same two fields).
+-const Rec = struct { n_hca: u32 = 2, gid: [max_hcas][16]u8 };
++const Rec = struct { n_hca: u32 = 2, gid: [max_hcas][16]u8 = @splat(@splat(0)) };
+ 
+ fn gid(a: u8, b: u8, c: u8, d: u8) [16]u8 {
+     return .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d };
+ }
+ 
++fn rec2(g0: [16]u8, g1: [16]u8) Rec {
++    return .{ .n_hca = 2, .gid = .{ g0, g1, @splat(0), @splat(0) } };
++}
++
++fn rec4(g0: [16]u8, g1: [16]u8, g2: [16]u8, g3: [16]u8) Rec {
++    return .{ .n_hca = 4, .gid = .{ g0, g1, g2, g3 } };
++}
++
+ fn expectSameNumbered(all: []const Rec) !void {
+     for (0..all.len) |me| try t.expectEqualDeep(sameNumbered(all.len, me, all[me].n_hca), agreed(all, me));
+ }
+ 
+ // HCA 0 is port 0's function, HCA 1 port 1's; cables 0-1, 1-2 and 2-0 are each their own /24 (third octet 20, 21, 22)
+ const tri = [3]Rec{
+-    .{ .gid = .{ gid(10, 41, 22, 1), gid(10, 41, 20, 1) } },
+-    .{ .gid = .{ gid(10, 41, 20, 2), gid(10, 41, 21, 2) } },
+-    .{ .gid = .{ gid(10, 41, 21, 3), gid(10, 41, 22, 3) } },
++    rec2(gid(10, 41, 22, 1), gid(10, 41, 20, 1)),
++    rec2(gid(10, 41, 20, 2), gid(10, 41, 21, 2)),
++    rec2(gid(10, 41, 21, 3), gid(10, 41, 22, 3)),
+ };
+ 
+ test "a switch, two rails and two ranks on cables keep the same-numbered HCAs: queue pairs, flags and kernel stride" {
+     var sw: [4]Rec = undefined;
+-    for (&sw, 0..) |*r, i| r.* = .{ .gid = .{ gid(192, 0, 2, @intCast(10 + 2 * i)), gid(192, 0, 2, @intCast(11 + 2 * i)) } };
++    for (&sw, 0..) |*r, i| r.* = rec2(gid(192, 0, 2, @intCast(10 + 2 * i)), gid(192, 0, 2, @intCast(11 + 2 * i)));
+     try expectSameNumbered(&sw);
+     var rails: [4]Rec = undefined;
+-    for (&rails, 0..) |*r, i| r.* = .{ .gid = .{ gid(198, 51, 100, @intCast(10 + i)), gid(198, 51, 101, @intCast(10 + i)) } };
++    for (&rails, 0..) |*r, i| r.* = rec2(gid(198, 51, 100, @intCast(10 + i)), gid(198, 51, 101, @intCast(10 + i)));
+     try expectSameNumbered(&rails);
+-    try expectSameNumbered(&.{ .{ .gid = .{ gid(10, 9, 0, 1), gid(10, 9, 1, 1) } }, .{ .gid = .{ gid(10, 9, 0, 2), gid(10, 9, 1, 2) } } });
+-    const one = [2]Rec{ .{ .n_hca = 1, .gid = .{ gid(10, 9, 0, 1), @splat(0) } }, .{ .n_hca = 1, .gid = .{ gid(10, 9, 0, 2), @splat(0) } } };
++    try expectSameNumbered(&.{ rec2(gid(10, 9, 0, 1), gid(10, 9, 1, 1)), rec2(gid(10, 9, 0, 2), gid(10, 9, 1, 2)) });
++    const one = [2]Rec{ .{ .n_hca = 1, .gid = .{ gid(10, 9, 0, 1), @splat(0), @splat(0), @splat(0) } }, .{ .n_hca = 1, .gid = .{ gid(10, 9, 0, 2), @splat(0), @splat(0), @splat(0) } } };
+     try expectSameNumbered(&one);
+     // stripes equal n_hca and stripe h is HCA h, so the flag offsets and the kernel's stride are the old ones
+     const p = agreed(&sw, 1);
+@@ -123,16 +235,59 @@ test "a switchless triangle of GB10s, the same names everywhere, each cable a po
+     }
+ }
+ 
+-test "a ring of four and a plan one rank alone could keep stay same-numbered on every rank, as does an IPv6 GID" {
+-    // rank r's HCA 0 is cabled to rank r + 1's HCA 1: the far ranks share no cable, so the probe then keeps NCCL
+-    var ring: [4]Rec = undefined;
+-    for (&ring, 0..) |*r, i| r.* = .{ .gid = .{ gid(10, 41, @intCast(i), 1), gid(10, 41, @intCast((i + 3) % 4), 2) } };
+-    try expectSameNumbered(&ring);
++test "a 4-node switchless ring (both single-rail 2-HCA and dual-rail 4-HCA) resolves to a canonical ring topology" {
++    // 2-HCA single-rail ring
++    var ring2: [4]Rec = undefined;
++    for (&ring2, 0..) |*r, i| r.* = rec2(gid(10, 41, @intCast(i), 1), gid(10, 41, @intCast((i + 3) % 4), 2));
++    for (0..4) |me| {
++        const topo = topology(&ring2, me);
++        try t.expect(topo.ring != null);
++        const rg = topo.ring.?;
++        try t.expectEqual(@as(u32, 1), topo.plan.stripes);
++        try t.expectEqual(@as(u8, @intCast((me + 1) % 4)), rg.cw);
++        try t.expectEqual(@as(u8, @intCast((me + 3) % 4)), rg.ccw);
++        try t.expectEqual(@as(u8, @intCast((me + 2) % 4)), rg.far);
++        try t.expectEqual(@as(u32, 0), topo.plan.pairs[rg.far].n);
++    }
++
++    // 4-HCA dual-rail switchless ring topology (four /24 point-to-point rails per hop)
++    const ring4 = [4]Rec{
++        // rank 0: rail-A cw=.3.11, ccw=.1.12; rail-B cw=.4.11, ccw=.2.12
++        rec4(gid(10, 10, 3, 11), gid(10, 10, 1, 12), gid(10, 10, 4, 11), gid(10, 10, 2, 12)),
++        // rank 1: rail-A ccw=.3.12, cw=.5.11; rail-B ccw=.4.12, cw=.6.11
++        rec4(gid(10, 10, 3, 12), gid(10, 10, 5, 11), gid(10, 10, 4, 12), gid(10, 10, 6, 11)),
++        // rank 2: rail-A ccw=.5.12, cw=.7.11; rail-B ccw=.6.12, cw=.8.11
++        rec4(gid(10, 10, 5, 12), gid(10, 10, 7, 11), gid(10, 10, 6, 12), gid(10, 10, 8, 11)),
++        // rank 3: rail-A cw=.1.11, ccw=.7.12; rail-B cw=.2.11, ccw=.8.12
++        rec4(gid(10, 10, 1, 11), gid(10, 10, 7, 12), gid(10, 10, 2, 11), gid(10, 10, 8, 12)),
++    };
++    for (0..4) |me| {
++        const topo = topology(&ring4, me);
++        try t.expect(topo.ring != null);
++        const rg = topo.ring.?;
++        try t.expectEqual(@as(u32, 2), topo.plan.stripes);
++        try t.expectEqual(@as(u8, @intCast((me + 1) % 4)), rg.cw);
++        try t.expectEqual(@as(u8, @intCast((me + 3) % 4)), rg.ccw);
++        try t.expectEqual(@as(u8, @intCast((me + 2) % 4)), rg.far);
++        try t.expectEqual(@as(u32, 0), topo.plan.pairs[rg.far].n);
++        for ([_]usize{ rg.cw, rg.ccw }) |nbr| {
++            const p = topo.plan.pairs[nbr];
++            const back = topology(&ring4, nbr).plan.pairs[me];
++            try t.expectEqual(@as(u32, 2), p.n);
++            for (0..2) |s| {
++                try t.expect(sameNet(ring4[me].gid[p.mine[s]], ring4[nbr].gid[p.theirs[s]]));
++                // Stripe s agrees on both ends of the link!
++                try t.expectEqual(p.mine[s], back.theirs[s]);
++                try t.expectEqual(p.theirs[s], back.mine[s]);
++            }
++        }
++    }
++
+     // rank 0 reaches both peers on its own cables, but ranks 1 and 2 share none: rank 0 alone must not pair by /24
+     const lone = [3]Rec{
+-        .{ .gid = .{ gid(10, 7, 1, 1), gid(10, 7, 2, 1) } },
+-        .{ .gid = .{ gid(10, 7, 1, 2), gid(10, 7, 3, 2) } },
+-        .{ .gid = .{ gid(10, 7, 2, 3), gid(10, 7, 4, 3) } },
++        rec2(gid(10, 7, 1, 1), gid(10, 7, 2, 1)),
++        rec2(gid(10, 7, 1, 2), gid(10, 7, 3, 2)),
++        rec2(gid(10, 7, 2, 3), gid(10, 7, 4, 3)),
+     };
+     _ = try planOf(&lone, 0);
+     try t.expectError(error.BadRecord, planOf(&lone, 1));
+@@ -146,9 +301,9 @@ test "a ring of four and a plan one rank alone could keep stay same-numbered on
+ test "TF_ROCE_HCA past max_hcas names is refused by name instead of cut, and NCCL_IB_HCA is left to NCCL" {
+     const environment = @import("sys").environment;
+     try t.expectEqual(@as(u64, max_hcas), environment.rule("TF_ROCE_HCA").max);
+-    try t.expectEqual(@as(?u64, 2), try environment.parse("TF_ROCE_HCA", "rocep1s0f0,rocep1s0f1"));
+-    try t.expectError(error.InvalidEnvironment, environment.parse("TF_ROCE_HCA", "rocep1s0f0,roceP2p1s0f0,rocep1s0f1"));
++    try t.expectEqual(@as(?u64, 4), try environment.parse("TF_ROCE_HCA", "rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1"));
++    try t.expectError(error.InvalidEnvironment, environment.parse("TF_ROCE_HCA", "a,b,c,d,e"));
+     var names: [max_hcas][64]u8 = undefined;
+     var lens: [max_hcas]usize = undefined;
+-    try t.expectEqual(@as(u32, 2), try verbs.hcaNames("a,b,c,d", &names, &lens));
++    try t.expectEqual(@as(u32, 4), try verbs.hcaNames("a,b,c,d,e", &names, &lens));
+ }
+diff --git a/zig/src/cuda/roce_verbs.zig b/zig/src/cuda/roce_verbs.zig
+index 08d68d6b1..042a550fa 100644
+--- a/zig/src/cuda/roce_verbs.zig
++++ b/zig/src/cuda/roce_verbs.zig
+@@ -1,7 +1,7 @@
+ //! libibverbs for the RoCE all-gather (rdma-core's verbs.h ABI, offsets checked) and the HCA and GID lookups.
+ const std = @import("std");
+ 
+-pub const max_hcas = 2;
++pub const max_hcas = 4;
+ 
+ // -- libibverbs (the ABI of rdma-core's verbs.h; offsets checked against its headers) ---------------------------------
+ pub const Device = opaque {};
+@@ -167,3 +167,47 @@ pub fn gidIndex(io: std.Io, gpa: std.mem.Allocator, name: []const u8, set: bool)
+     }
+     return error.NoHca;
+ }
++
++/// Parse a sysfs GID text line (`0000:0000:...:c0a8:c10b`) into 16 big-endian bytes, or null if malformed.
++pub fn parseGid(raw: []const u8) ?[16]u8 {
++    const s = std.mem.trim(u8, raw, " \t\r\n");
++    var out: [16]u8 = undefined;
++    var it = std.mem.splitScalar(u8, s, ':');
++    var i: usize = 0;
++    while (it.next()) |part| : (i += 1) {
++        if (i >= 8 or part.len != 4) return null;
++        const v = std.fmt.parseInt(u16, part, 16) catch return null;
++        out[2 * i] = @intCast(v >> 8);
++        out[2 * i + 1] = @intCast(v & 0xff);
++    }
++    if (i != 8) return null;
++    return out;
++}
++
++/// Probe configured HCAs' RoCE v2 IPv4 GIDs directly from sysfs without opening libibverbs or allocating MRs.
++/// Returns the number of HCAs populated (0 if unavailable or any configured HCA fails to read).
++pub fn probeGids(io: std.Io, gpa: std.mem.Allocator, out: *[max_hcas][16]u8) u32 {
++    const setting = hcaSetting() catch return 0;
++    var names: [max_hcas][64]u8 = undefined;
++    var lens: [max_hcas]usize = undefined;
++    const n = hcaNames(setting, &names, &lens) catch return 0;
++    const gid_set = @import("sys").getenv("TF_ROCE_GID_INDEX") != null;
++    const cwd = std.Io.Dir.cwd();
++    for (0..n) |h| {
++        const name = names[h][0..lens[h]];
++        const idx = gidIndex(io, gpa, name, gid_set) catch return 0;
++        var pbuf: [160]u8 = undefined;
++        const gpath = std.fmt.bufPrint(&pbuf, "/sys/class/infiniband/{s}/ports/1/gids/{d}", .{ name, idx }) catch return 0;
++        const text = cwd.readFileAlloc(io, gpath, gpa, .limited(64)) catch return 0;
++        defer gpa.free(text);
++        out[h] = parseGid(text) orelse return 0;
++    }
++    return n;
++}
++
++test "parseGid: decodes sysfs IPv4-mapped RoCE v2 GIDs and rejects malformed input" {
++    const got = parseGid("0000:0000:0000:0000:0000:ffff:c0a8:c10b\n").?;
++    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 193, 11 }, &got);
++    try std.testing.expectEqual(@as(?[16]u8, null), parseGid("0000:0000:ffff"));
++    try std.testing.expectEqual(@as(?[16]u8, null), parseGid("0000:0000:0000:0000:0000:ffff:zzzz:c10b"));
++}
+diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
+index d0d405f93..1abca3e36 100644
+--- a/zig/src/cuda/tp_group.zig
++++ b/zig/src/cuda/tp_group.zig
+@@ -28,6 +28,7 @@ pub const Group = struct {
+     aborted: std.atomic.Value(bool) = .init(false),
+     fast: ?*roce.Gather = null, // the ranks' small all-gathers by RoCE writes (openRoce), when every rank brought it up
+     multi: ?Multi = null, // three ranks or more: small all-gathers on a borrowed wire, set once every rank's probe agreed
++    ring_topo: bool = false, // physical 4-node switchless ring detected (tracked independently of live RoCE init)
+ 
+     /// Rank `rank` of `world` (NCCL opened at run time; NCCL_COMM_ID names rank 0's address, every rank the same).
+     pub fn open(d: *const driver.Driver, rank: usize, world: usize) !Group {
+@@ -78,7 +79,14 @@ pub const Group = struct {
+             if (g.rank == 0) std.log.info("RoCE all-gather: {d} ranks; this path carries at most {d}, NCCL carries every gather", .{ g.world, roce.max_world });
+             return;
+         }
+-        g.fast = try roce.Gather.init(gpa, io, d, g, s, roce.wanted(g.world), max_bytes);
++        var is_ring = false;
++        g.fast = try roce.Gather.init(gpa, io, d, g, s, roce.wanted(g.world), max_bytes, &is_ring);
++        if (is_ring) {
++            g.ring_topo = true;
++            if (g.fast == null and g.rank == 0) {
++                std.log.info("RoCE all-gather: 4-node switchless ring topology detected (RoCE inactive); keeping ring-safe collectives", .{});
++            }
++        }
+     }
+ 
+     /// A failed RoCE gather's error (its rows hold nothing valid): call it after a synchronize that reads a gather.
+@@ -94,6 +102,13 @@ pub const Group = struct {
+         try g.call(g.lib.api.ncclAllGather(mine, all, bytes, .u8, g.comm, s.handle), "ncclAllGather");
+     }
+ 
++    /// Whether this group is running on a 4-node switchless RoCE ring (no direct P2P links between non-adjacent ranks).
++    pub fn isRing(g: *const Group) bool {
++        if (g.ring_topo) return true;
++        if (g.fast) |f| return f.ring != null;
++        return false;
++    }
++
+     /// Whether one-round BF16 RoCE all-reduce of `bf16_bytes` is available on this group.
+     pub fn canRoceAllReduce(g: *const Group, bf16_bytes: usize) bool {
+         if (g.fast) |f| return f.fits(bf16_bytes);
+@@ -261,3 +276,11 @@ test "benchmark group: communicator count and rank refuse stored placement hints
+     defer Fake.fail_count = false;
+     try std.testing.expectError(error.NcclFailed, g.benchmarkShape());
+ }
++
++test "isRing stays true when physical ring topology is detected even if RoCE fast transport is null" {
++    var g: Group = .{ .lib = undefined, .comm = null, .rank = 0, .world = 4 };
++    try std.testing.expect(!g.isRing());
++    g.ring_topo = true;
++    try std.testing.expect(g.fast == null);
++    try std.testing.expect(g.isRing());
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828bf..d1cda69be 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -264,7 +264,12 @@ pub const Engine = struct {
+     /// TF_INKLING2_ORDERED_EXCHANGE=0 a wider call's fp32 gather goes to NCCL.
+     pub fn roceBytes(e: *const Engine) usize {
+         _ = e.pass_rows;
+-        return prompt_rows * @as(usize, e.c.hidden) * 4;
++        const full = prompt_rows * @as(usize, e.c.hidden) * 4;
++        // At TP>=4 with 4-slot RoCE ring buffers, size each slot to hold a full prompt_rows BF16 all-reduce
++        // (2048 * 4608 * 2 = 18 MiB -> 288 MiB pinned RAM/rank), so every prefill/decode/verify/DSpark
++        // collective up to prompt_rows stays on 1-round Ring-RoCE without falling back to FP32 ncclAllGather.
++        const bf16_full = prompt_rows * @as(usize, e.c.hidden) * 2;
++        return if (e.w.share.world >= 4) @min(full, bf16_full) else full;
+     }
+ 
+     fn convBytes(e: *const Engine) usize {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..0914ae1b6 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -963,6 +963,9 @@ pub const Forward = struct {
+         const world = f.w.share.world;
+         const rank = f.w.share.rank;
+         if (!x.ordered or f.decode or n < ordered_rows or !ops.splits(h, world)) return null;
++        // On a 4-node switchless ring, non-adjacent ranks have no direct cable for P2P ncclSend/ncclRecv;
++        // fall through to ring-safe allGather instead of crashing in ncclGroupEnd.
++        if (x.group) |g| if (g.isRing()) return null;
+         const k = &f.m.ops;
+         const s = f.stream;
+         const sc = h / world;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index cad7d055d..fb23785a7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -108,7 +108,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_ROCE_PIN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 on Linux: pin the RoCE proxy thread to a highest-capacity CPU core at normal priority; unset or blank is 1)" },
+     .{ .name = "TF_ROCE_CPU", .scope = .cuda, .kind = .u32, .forms = "explicit Linux CPU index to pin the RoCE proxy thread to (overrides auto highest-capacity core selection)" },
+     .{ .name = "TF_QWEN35_CHUNK_SOLO", .scope = .cuda, .kind = .size, .forms = "a solo prompt pass's rows, 4096 (off) or 8192" },
+-    .{ .name = "TF_ROCE_HCA", .scope = .cuda, .kind = .names, .max = 2, .forms = "one or two RDMA device names, comma-separated (the RoCE all-gather stripes over at most two)" },
++    .{ .name = "TF_ROCE_HCA", .scope = .cuda, .kind = .names, .max = 4, .forms = "up to four RDMA device names, comma-separated (two per rail on a switchless ring)" },
+     .{ .name = "TF_GEMMA4_CHUNK_SOLO", .scope = .gemma4, .kind = .size, .forms = "a solo prompt pass's rows, a multiple of 512 up to 4096" },
+     .{ .name = "TF_GEMMA4_ARGMAX_GRAPH", .scope = .gemma4, .kind = .flag, .forms = "0 or 1 (1 puts a greedy round's argmax in the target graph; default 0)" },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "whole prompt rows a chunk, 1 through 1024 (checked when a Drama 3 checkpoint opens)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..7a4157d67 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -17,7 +17,7 @@ const Env = struct {
+ test "environment: every strict reader refuses bad text before opening a model, naming value and accepted forms" {
+     for (e.rules) |r| {
+         try t.expectEqual(@as(?u64, null), try e.parse(r.name, null));
+-        const bad: []const []const u8 = if (r.kind == .path) &.{ "key\nfile", "key\x1b[2Kfile", "\x7f" } else if (r.kind == .names) &.{ "a,b,c", ",", "1\nwrong" } else if (e.isReal(r.kind)) &.{ "typo", "nan", "-inf", "1\nwrong" } else &.{ "typo", "-1", "18446744073709551616", "1\nwrong" };
++        const bad: []const []const u8 = if (r.kind == .path) &.{ "key\nfile", "key\x1b[2Kfile", "\x7f" } else if (r.kind == .names) &.{ "a,b,c,d,e", ",", "1\nwrong" } else if (e.isReal(r.kind)) &.{ "typo", "nan", "-inf", "1\nwrong" } else &.{ "typo", "-1", "18446744073709551616", "1\nwrong" };
+         for (bad) |raw| {
+             try t.expectError(error.InvalidEnvironment, e.parse(r.name, raw));
+             const why = (try e.refusal(a, Env{ .name = r.name, .raw = raw }, all)).?;
+@@ -336,7 +336,7 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
+         .{ "TF_MINIMAX_GRAPHS", "2" },                 .{ "TF_MINIMAX_GRAPHS", "on" },
+         .{ "TF_MTP_TREES", "yes" },                    .{ "TF_MTP_BATCH", "off" },
+         .{ "TF_QWEN_POOL_LOG", "true" },               .{ "TF_COST_KEY_TRACE", "on" },
+-        .{ "TF_COST_KEY_TRACE", "on" },                .{ "TF_ROCE_HCA", "rocep1s0f0,roceP2p1s0f0,rocep1s0f1" },
++        .{ "TF_COST_KEY_TRACE", "on" },                .{ "TF_ROCE_HCA", "a,b,c,d,e" },
+         .{ "GLM_POOL_TOKENS", "0" },                   .{ "GLM_POOL_TOKENS", "1023" },
+         .{ "GLM_POOL_TOKENS", "4294967232" },          .{ "GLM_POOL_TOKENS", "2k" },
+         .{ "GLM_POOL_TOKENS", "+2000000" },            .{ "GLM_POOL_TOKENS", "-1" },

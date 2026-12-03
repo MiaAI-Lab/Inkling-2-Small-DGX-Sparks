@@ -1,0 +1,636 @@
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 4a95696b2..07110550a 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -669,6 +669,7 @@ struct Q8Set {
+     void* out[kQ8Set];
+     int J[kQ8Set], out_bf16[kQ8Set], start[kQ8Set + 1];
+     int n, rows, C;
++    int is_q4[kQ8Set];
+ };
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8dot_set(const Q8Set a) {
+     const int b = blockIdx.x;
+@@ -1986,6 +1987,152 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ink2_top1_parts(
+     }
+ }
+ 
++namespace q4a32 {
++__device__ __forceinline__ float sum2_bf16(uint32_t u) {
++    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
++    return f.x + f.y;
++}
++
++__device__ __forceinline__ uint32_t u4x2_raw_to_bf16x2(uint32_t byte) {
++    // 4-bit unsigned integers 0..15 convert to BF16 with zero rounding error.
++    const float f0 = static_cast<float>(byte & 0xfu);
++    const float f1 = static_cast<float>((byte >> 4) & 0xfu);
++#if __CUDA_ARCH__ >= 800
++    uint32_t out;
++    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(f0), "f"(f1));
++    return out;
++#else
++    return static_cast<uint32_t>(tobf(f0)) | (static_cast<uint32_t>(tobf(f1)) << 16);
++#endif
++}
++
++template <bool OUT_BF16, int MT = 1>
++__device__ __forceinline__ void q4a32TcCore(const uint16_t* __restrict__ x, const uint8_t* __restrict__ W,
++                                            const uint32_t* __restrict__ ms, void* __restrict__ out,
++                                            int rows, int J, int C, int c0, Q8TcSmem<MT>& sh) {
++    // Exact-FP32-scale Q4A32 Tensor Core GEMM for all rows in 1..32:
++    //   sum_{k in g32} x_k * (lo + sc * q_k) = lo * sum(x_k) + sc * mma(x_k, q_k)
++    // Both x_k (BF16) and q_k (0..15) are exact in BF16 MMA; lo and sc (FP16 -> FP32) are applied in FP32
++    // after each 32-element group without ever rounding dequantized weights to BF16.
++    // 0-ULP bit-exact across rows == 1 and rows in 2..32 with 0 bytes stack frame and 0 register spills.
++    constexpr int WK = 8, NT = 2;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int ng128 = C >> 7;
++    const int ng32 = C >> 5;
++    const uint16_t* xr0[MT];
++    const uint16_t* xr1[MT];
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        xr0[m] = (m * 16 + g < rows) ? x + static_cast<size_t>(m * 16 + g) * C : nullptr;
++        xr1[m] = (m * 16 + g + 8 < rows) ? x + static_cast<size_t>(m * 16 + g + 8) * C : nullptr;
++    }
++    float acc[MT][NT][4];
++#pragma unroll
++    for (int m = 0; m < MT; ++m)
++#pragma unroll
++        for (int i = 0; i < NT; ++i) acc[m][i][0] = acc[m][i][1] = acc[m][i][2] = acc[m][i][3] = 0.0f;
++
++    for (int grp = warp; grp < ng128; grp += WK) {
++        const int kb = grp * 128;
++        uint32_t a[MT][8][4];
++        float xsum0[MT][4], xsum1[MT][4];
++#pragma unroll
++        for (int m = 0; m < MT; ++m) {
++#pragma unroll
++            for (int kt = 0; kt < 8; ++kt) {
++                const int o0 = kb + kt * 16 + 2 * t;
++                a[m][kt][0] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0) : 0u;
++                a[m][kt][1] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0) : 0u;
++                a[m][kt][2] = xr0[m] ? *reinterpret_cast<const uint32_t*>(xr0[m] + o0 + 8) : 0u;
++                a[m][kt][3] = xr1[m] ? *reinterpret_cast<const uint32_t*>(xr1[m] + o0 + 8) : 0u;
++            }
++#pragma unroll
++            for (int g32 = 0; g32 < 4; ++g32) {
++                float s0 = (sum2_bf16(a[m][2 * g32][0]) + sum2_bf16(a[m][2 * g32][2]))
++                         + (sum2_bf16(a[m][2 * g32 + 1][0]) + sum2_bf16(a[m][2 * g32 + 1][2]));
++                s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
++                s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
++                xsum0[m][g32] = s0;
++                float s1 = (sum2_bf16(a[m][2 * g32][1]) + sum2_bf16(a[m][2 * g32][3]))
++                         + (sum2_bf16(a[m][2 * g32 + 1][1]) + sum2_bf16(a[m][2 * g32 + 1][3]));
++                s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
++                s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
++                xsum1[m][g32] = s1;
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < NT; ++i) {
++            const int col = c0 + i * 8 + g;
++            const bool ok = col < J;
++            const uint8_t* wp = ok ? W + static_cast<size_t>(col) * (C >> 1) + grp * 64 : nullptr;
++            const uint4 u = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
++            const uint32_t raw_ms = ok ? __ldg(ms + static_cast<size_t>(col) * ng32 + grp * 4 + t) : 0u;
++            uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
++            dst[t] = u;
++            sh.wsh[warp][g][16 + t] = raw_ms;
++            __syncwarp();
++            const uint8_t* row8 = reinterpret_cast<const uint8_t*>(sh.wsh[warp][g]);
++#pragma unroll
++            for (int g32 = 0; g32 < 4; ++g32) {
++                float d[MT][4];
++#pragma unroll
++                for (int m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
++#pragma unroll
++                for (int sub = 0; sub < 2; ++sub) {
++                    const int kt = 2 * g32 + sub;
++                    const uint32_t b0 = u4x2_raw_to_bf16x2(row8[kt * 8 + t]);
++                    const uint32_t b1 = u4x2_raw_to_bf16x2(row8[kt * 8 + 4 + t]);
++#pragma unroll
++                    for (int m = 0; m < MT; ++m) {
++                        q8_mma16816(d[m], a[m][kt][0], a[m][kt][1], a[m][kt][2], a[m][kt][3], b0, b1);
++                    }
++                }
++                const uint32_t ms0 = sh.wsh[warp][2 * t][16 + g32];
++                const uint32_t ms1 = sh.wsh[warp][2 * t + 1][16 + g32];
++                const float2 ls0 = __half22float2(*reinterpret_cast<const __half2*>(&ms0));
++                const float2 ls1 = __half22float2(*reinterpret_cast<const __half2*>(&ms1));
++#pragma unroll
++                for (int m = 0; m < MT; ++m) {
++                    acc[m][i][0] = fmaf(ls0.x, xsum0[m][g32], fmaf(ls0.y, d[m][0], acc[m][i][0]));
++                    acc[m][i][1] = fmaf(ls1.x, xsum0[m][g32], fmaf(ls1.y, d[m][1], acc[m][i][1]));
++                    acc[m][i][2] = fmaf(ls0.x, xsum1[m][g32], fmaf(ls0.y, d[m][2], acc[m][i][2]));
++                    acc[m][i][3] = fmaf(ls1.x, xsum1[m][g32], fmaf(ls1.y, d[m][3], acc[m][i][3]));
++                }
++            }
++        }
++    }
++
++    __syncthreads();
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++#pragma unroll
++        for (int i = 0; i < NT; ++i) {
++            sh.red[warp][m * 16 + g][i * 8 + 2 * t]         = acc[m][i][0];
++            sh.red[warp][m * 16 + g][i * 8 + 2 * t + 1]     = acc[m][i][1];
++            sh.red[warp][m * 16 + g + 8][i * 8 + 2 * t]     = acc[m][i][2];
++            sh.red[warp][m * 16 + g + 8][i * 8 + 2 * t + 1] = acc[m][i][3];
++        }
++    }
++    __syncthreads();
++    const int r_base = threadIdx.x >> 4, col_local = threadIdx.x & 15;
++    const int col = c0 + col_local;
++#pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        const int r = m * 16 + r_base;
++        if (r < rows && col < J) {
++            float sum = sh.red[0][r][col_local];
++#pragma unroll
++            for (int w = 1; w < WK; ++w) sum += sh.red[w][r][col_local];
++            if constexpr (OUT_BF16)
++                static_cast<uint16_t*>(out)[static_cast<size_t>(r) * J + col] = tobf(sum);
++            else
++                static_cast<float*>(out)[static_cast<size_t>(r) * J + col] = sum;
++        }
++    }
++}
++}  // namespace q4a32
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set a) {
+     __shared__ __align__(16) Q8TcSmem<1> sh;
+     tf_pdl::enter();
+@@ -1994,10 +2141,16 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set(const Q8Set
+ #pragma unroll
+     for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
+     const int c0 = (b - a.start[m]) * 16;
+-    if (a.out_bf16[m])
++    if (a.is_q4[m]) {
++        if (a.out_bf16[m])
++            q4a32::q4a32TcCore<true, 1>(a.x[m], reinterpret_cast<const uint8_t*>(a.W[m]), reinterpret_cast<const uint32_t*>(a.scale[m]), a.out[m], a.rows, a.J[m], a.C, c0, sh);
++        else
++            q4a32::q4a32TcCore<false, 1>(a.x[m], reinterpret_cast<const uint8_t*>(a.W[m]), reinterpret_cast<const uint32_t*>(a.scale[m]), a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    } else if (a.out_bf16[m]) {
+         q8TcCore<true, false, false, 1>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
+-    else
++    } else {
+         q8TcCore<false, false, false, 1>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    }
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_m2(const Q8Set a) {
+@@ -2008,10 +2161,48 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_m2(const Q8S
+ #pragma unroll
+     for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
+     const int c0 = (b - a.start[m]) * 16;
+-    if (a.out_bf16[m])
++    if (a.is_q4[m]) {
++        if (a.out_bf16[m])
++            q4a32::q4a32TcCore<true, 2>(a.x[m], reinterpret_cast<const uint8_t*>(a.W[m]), reinterpret_cast<const uint32_t*>(a.scale[m]), a.out[m], a.rows, a.J[m], a.C, c0, sh);
++        else
++            q4a32::q4a32TcCore<false, 2>(a.x[m], reinterpret_cast<const uint8_t*>(a.W[m]), reinterpret_cast<const uint32_t*>(a.scale[m]), a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    } else if (a.out_bf16[m]) {
+         q8TcCore<true, false, false, 2>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
+-    else
++    } else {
+         q8TcCore<false, false, false, 2>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_bf16(
++    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    void* __restrict__ out, int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    q4a32::q4a32TcCore<true, 1>(x, W, ms, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_bf16_m2(
++    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    void* __restrict__ out, int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    q4a32::q4a32TcCore<true, 2>(x, W, ms, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_f32(
++    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    void* __restrict__ out, int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    q4a32::q4a32TcCore<false, 1>(x, W, ms, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q4a32_tc_f32_m2(
++    const uint16_t* __restrict__ x, const uint8_t* __restrict__ W, const uint32_t* __restrict__ ms,
++    void* __restrict__ out, int rows, int J, int C) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    q4a32::q4a32TcCore<false, 2>(x, W, ms, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh);
+ }
+ 
+ // Router picks per row from raw pre-sigmoid fp32 logits (after cuBLASLt BF16->F32 router GEMM): applies sigmoid
+@@ -2295,3 +2486,84 @@ tf_ink2_q8_to_mxfp8(const int8_t* __restrict__ codes, const float* __restrict__
+     out[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
+     if (lane == 0) sc[mxfp8q::scale_idx(r, kg, k_groups_pad)] = e;
+ }
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_q4a32_rows(const uint16_t* __restrict__ W, uint8_t* __restrict__ codes,
++                   uint32_t* __restrict__ ms, int N, int K) {
++    const int ng = K >> 5;
++    const int gid = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    if (gid >= N * ng) return;
++    const int r = gid / ng, grp = gid - r * ng;
++    const float v = bf(W[static_cast<size_t>(r) * K + (grp << 5) + lane]);
++    float lo = v, hi = v;
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        lo = fminf(lo, __shfl_xor_sync(0xffffffffu, lo, o));
++        hi = fmaxf(hi, __shfl_xor_sync(0xffffffffu, hi, o));
++    }
++    const float sc = (hi > lo) ? (hi - lo) / 15.0f : 0.0f;
++    const __half2 h2 = __floats2half2_rn(lo, sc);
++    const float2 ls = __half22float2(h2);
++    const float lo_h = ls.x;
++    const float sc_h = ls.y;
++    const float inv = (sc_h > 0.0f) ? (1.0f / sc_h) : 0.0f;
++    const int q = max(0, min(15, __float2int_rn((v - lo_h) * inv)));
++    const int q_hi = __shfl_down_sync(0xffffffffu, q, 1);
++    if ((lane & 1) == 0) {
++        codes[static_cast<size_t>(r) * (K >> 1) + (grp << 4) + (lane >> 1)] = static_cast<uint8_t>(q | (q_hi << 4));
++    }
++    if (lane == 0) {
++        ms[static_cast<size_t>(r) * ng + grp] = *reinterpret_cast<const uint32_t*>(&h2);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_q4a32_expand(const uint8_t* __restrict__ codes, const uint32_t* __restrict__ ms,
++                     uint16_t* __restrict__ out, long long vecs) {
++    const long long v = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (v >= vecs) return;
++    const long long e = v * 16;
++    const uint32_t raw_ms = __ldg(ms + (e >> 5));
++    const float2 ls = __half22float2(*reinterpret_cast<const __half2*>(&raw_ms));
++    const uint2 q = __ldg(reinterpret_cast<const uint2*>(codes + (e >> 1)));
++    const uint32_t w[2] = {q.x, q.y};
++    uint32_t o[8];
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const uint32_t ww = w[i];
++#pragma unroll
++        for (int p = 0; p < 4; ++p) {
++            const float f0 = fmaf(static_cast<float>((ww >> (p * 8)) & 0xfu), ls.y, ls.x);
++            const float f1 = fmaf(static_cast<float>((ww >> (p * 8 + 4)) & 0xfu), ls.y, ls.x);
++            o[i * 4 + p] = static_cast<uint32_t>(tobf(f0)) | (static_cast<uint32_t>(tobf(f1)) << 16);
++        }
++    }
++    uint4* dst = reinterpret_cast<uint4*>(out + e);
++    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
++    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_ink2_q4a32_to_mxfp8(const uint8_t* __restrict__ codes, const uint32_t* __restrict__ ms,
++                       uint8_t* __restrict__ out, uint8_t* __restrict__ sc, int rows, int K) {
++    const int k_groups = K >> 5;
++    const int k_groups_pad = (k_groups + 3) & ~3;
++    const int grp_idx = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    const int r = grp_idx / k_groups;
++    const int kg = grp_idx % k_groups;
++    if (r >= rows) return;
++    const size_t off = static_cast<size_t>(r) * K + kg * 32 + lane;
++    const uint32_t raw_ms = __ldg(ms + static_cast<size_t>(r) * k_groups + kg);
++    const float2 ls = __half22float2(*reinterpret_cast<const __half2*>(&raw_ms));
++    const uint8_t byte = __ldg(codes + (off >> 1));
++    const int q = (lane & 1) ? ((byte >> 4) & 0xf) : (byte & 0xf);
++    const float v = fmaf(static_cast<float>(q), ls.y, ls.x);
++    float m = fabsf(v);
++    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++    const uint8_t e = mxfp8q::ue8m0_ceil(m);
++    const float inv_s = __uint_as_float(static_cast<uint32_t>(254u - e) << 23);
++    out[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
++    if (lane == 0) sc[mxfp8q::scale_idx(r, kg, k_groups_pad)] = e;
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index d1cda69be..4b94bf849 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -120,7 +120,7 @@ pub const Engine = struct {
+         errdefer e.m.deinit(); // e's copy: it holds the prompt projections and the scratch reserve grows
+         const env = @import("sys").environment;
+         e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
+-        const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
++        const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .dense_q4 = try env.read(bool, "TF_INKLING2_DENSE_Q4", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+         errdefer e.w.deinit();
+         const lp = e.m.launches;
+@@ -172,7 +172,11 @@ pub const Engine = struct {
+         if (e.w.bf16_dense) { // ModelOpt, or EXL3 routed experts beside the source's BF16 dense weights
+             if (e.w.dense_fp8) {
+                 // the projections are 8-bit already: TF_INKLING2_ATTN_FP8's e4m3 copies would duplicate them
+-                std.log.info("inkling2: TF_INKLING2_DENSE_FP8=1, q, k, v, r, gate and o are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
++                if (e.w.dense_q4) {
++                    std.log.info("inkling2: TF_INKLING2_DENSE_Q4=1, q, gate and o are asym group-32 INT4 (5.0 bpw), k, v and r stay 8-bit, bf16 freed (lossy)", .{});
++                } else {
++                    std.log.info("inkling2: TF_INKLING2_DENSE_FP8=1, q, k, v, r, gate and o are 8-bit (int8, a scale a 128-column group), bf16 freed (lossy)", .{});
++                }
+             } else if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8", false)) {
+                 try e.w.quantizeAttention(&e.m.ops, stream);
+                 std.log.info("inkling2: TF_INKLING2_ATTN_FP8=1, decode rows read e4m3 q, gate and o (lossy)", .{});
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index aa71501f3..9d1affb32 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1271,10 +1271,10 @@ pub const Forward = struct {
+             // prompt rows run the narrow projections on the main stream: one GEMM scratch, and they fill the GPU alone
+             const ss = if (!f.decode and ((f.m.prompt != null and n >= prompt_dense.min_rows) or (f.m.bf16_gemm != null and n >= 16))) s else sd.stream;
+             // TF_INKLING2_Q8_TC / TF_INKLING2_Q8_MERGE: decode rows' five 8-bit projections in one grid on main stream
+-            const merged_tc = f.decode and n >= 1 and n <= ops.q8_tc_rows_max and k.q8_tc and a.fp8 == null and
+-                a.q == .q8 and a.gate == .q8 and a.r == .q8 and a.k == .q8 and a.v == .q8;
+-            const merged = merged_tc or (f.decode and n == 1 and k.q8_merge and a.fp8 == null and a.q == .q8 and a.gate == .q8 and
+-                a.r == .q8 and a.k == .q8 and a.v == .q8);
++            const all_q8 = a.q == .q8 and a.gate == .q8 and a.r == .q8 and a.k == .q8 and a.v == .q8;
++            const any_q4 = all_q8 and (a.q.q8.q4 or a.gate.q8.q4 or a.r.q8.q4 or a.k.q8.q4 or a.v.q8.q4);
++            const merged_tc = f.decode and n >= 1 and n <= ops.q8_tc_rows_max and k.q8_tc and a.fp8 == null and all_q8;
++            const merged = merged_tc or (!any_q4 and f.decode and n == 1 and k.q8_merge and a.fp8 == null and all_q8);
+             try sd.fork.record(s);
+             try ss.wait(sd.fork);
+             if (!merged) {
+@@ -1318,8 +1318,11 @@ pub const Forward = struct {
+                 .q8 => |q| {
+                     try sd.fork.record(s);
+                     try sd.stream.wait(sd.fork);
+-                    try ops.l2Prefetch(k, sd.stream, q.codes, @as(usize, q.n) * q.k);
+-                    try ops.l2Prefetch(k, sd.stream, q.scale, @as(usize, q.n) * (q.k / ops.q8_group) * 4);
++                    const cbytes: usize = if (q.q4) @as(usize, q.n) * (q.k / 2) else @as(usize, q.n) * q.k;
++                    const grp: usize = if (q.q4) ops.q4_group else ops.q8_group;
++                    const sbytes: usize = @as(usize, q.n) * (@as(usize, q.k) / grp) * 4;
++                    try ops.l2Prefetch(k, sd.stream, q.codes, cbytes);
++                    try ops.l2Prefetch(k, sd.stream, q.scale, sbytes);
+                 },
+                 else => {},
+             };
+@@ -1441,7 +1444,8 @@ pub const Forward = struct {
+                 .q8 => |q| {
+                     try sd.fork.record(s);
+                     try sd.stream.wait(sd.fork);
+-                    try ops.l2Prefetch(k, sd.stream, q.codes, @min(@as(usize, q.n) * q.k, f.m.launches.l2_prefetch));
++                    const cbytes: usize = if (q.q4) @as(usize, q.n) * (q.k / 2) else @as(usize, q.n) * q.k;
++                    try ops.l2Prefetch(k, sd.stream, q.codes, @min(cbytes, f.m.launches.l2_prefetch));
+                 },
+                 else => {},
+             };
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 2e1be1731..e9495ecbe 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -32,6 +32,7 @@ pub const Q8Set = extern struct {
+     n: i32 = 0,
+     rows: i32 = 0,
+     c: i32 = 0,
++    is_q4: [5]i32 = @splat(0),
+ };
+ 
+ /// One call of q8dotSet: its rows' input, weight and output.
+@@ -102,6 +103,11 @@ pub const Kernels = struct {
+     q8_tc_f32_cap: [2]cuda.Function,
+     q8_tc_top1_cap: [2]cuda.Function,
+     q8_tc_set: [2]cuda.Function,
++    q4a32_rows: cuda.Function,
++    q4a32_expand: cuda.Function,
++    q4a32_to_mxfp8: cuda.Function,
++    q4a32_tc_bf16: [2]cuda.Function,
++    q4a32_tc_f32: [2]cuda.Function,
+     top1_parts: cuda.Function,
+     q8_fixed: ?[12]cuda.Function = null, // TF_INKLING2_Q8_FIXED: r8_c2 at 5..8 rows, r16_c2 at 9..16, rows fixed
+     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
+@@ -182,6 +188,11 @@ pub const Kernels = struct {
+             .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
+             .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
+             .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
++            .q4a32_rows = try mod.function("tf_ink2_q4a32_rows"),
++            .q4a32_expand = try mod.function("tf_ink2_q4a32_expand"),
++            .q4a32_to_mxfp8 = try mod.function("tf_ink2_q4a32_to_mxfp8"),
++            .q4a32_tc_bf16 = .{ try mod.function("tf_ink2_q4a32_tc_bf16"), try mod.function("tf_ink2_q4a32_tc_bf16_m2") },
++            .q4a32_tc_f32 = .{ try mod.function("tf_ink2_q4a32_tc_f32"), try mod.function("tf_ink2_q4a32_tc_f32_m2") },
+             .top1_parts = try mod.function("tf_ink2_top1_parts"),
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+@@ -331,10 +342,12 @@ pub fn fp8Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, scale: u64
+ }
+ 
+ /// An 8-bit [n, k] weight (TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8, bf16 freed at load): int8 codes [n, k] and
+-/// an fp32 scale a 128-column group [n, k / 128] (amax / 127). k % 128 == 0.
+-pub const Q8Linear = struct { codes: u64, scale: u64, n: u32, k: u32 };
++/// an fp32 scale a 128-column group [n, k / 128] (amax / 127). When `q4` is true (TF_INKLING2_DENSE_Q4), asymmetric
++/// group-32 INT4: packed uint8 codes [n, k / 2] and __half2 {lo, scale} [n, k / 32]. k % 128 == 0.
++pub const Q8Linear = struct { codes: u64, scale: u64, n: u32, k: u32, q4: bool = false };
+ 
+ pub const q8_group = 128;
++pub const q4_group = 32;
+ 
+ /// ops.cu's tf_ink2_q8dot_r{R}_c{NC} launches: R rows a block row, NC outputs a warp.
+ const q8_launches = [_][2]u32{ .{ 1, 1 }, .{ 1, 2 }, .{ 2, 1 }, .{ 2, 2 }, .{ 4, 1 }, .{ 4, 2 }, .{ 8, 2 }, .{ 16, 2 } };
+@@ -365,6 +378,7 @@ pub fn q8dotSet(k: *const Kernels, s: cuda.Stream, calls: []const Q8Call) !void
+     var m: Q8Set = .{ .n = @intCast(calls.len), .rows = 1, .c = @intCast(calls[0].w.k) };
+     var blocks: u32 = 0;
+     for (calls, 0..) |c, i| {
++        if (c.w.q4) return error.Inkling2Fp8Rows; // tf_ink2_q8dot_set reads int8 [N, K]; Q4 codes are [N, K/2]
+         if (c.w.k != calls[0].w.k or c.w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+         m.x[i] = c.x;
+         m.w[i] = c.w.codes;
+@@ -394,6 +408,7 @@ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8
+         m.out[i] = c.out;
+         m.j[i] = @intCast(c.w.n);
+         m.out_bf16[i] = @intFromBool(c.out_bf16);
++        m.is_q4[i] = @intFromBool(c.w.q4);
+         m.start[i] = @intCast(blocks);
+         blocks += (c.w.n + 15) / 16;
+     }
+@@ -405,7 +420,7 @@ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8
+ 
+ /// Fused Q8 Tensor Core FP32 GEMM + logit softcap (tanh(x / cap) * cap) for 1..32 rows (eliminates tf_ink2_softcap).
+ pub fn q8dotCap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, cap: f32) !void {
+-    if (rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    if (w.q4 or rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
+     for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
+@@ -423,7 +438,7 @@ pub fn top1PartIdsOff(rows: usize, n: usize) usize {
+ 
+ /// Fused Q8 TC lm_head + softcap + per-16-column-CTA greedy top-1 (writes partial vals/ids into `buf`).
+ pub fn q8dotTop1Cap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, buf: u64, rows: usize, real: usize, base: usize, cap: f32) !void {
+-    if (rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    if (w.q4 or rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+     const part_ids = buf + top1PartIdsOff(rows, w.n);
+     var a: cuda.Args = .{};
+     for ([_]u64{ x, w.codes, w.scale, buf, part_ids }) |v| a.add(v);
+@@ -449,6 +464,14 @@ pub fn top1Parts(k: *const Kernels, s: cuda.Stream, buf: u64, rows: usize, n: us
+ pub fn q8dot(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, out_bf16: bool, sigmoid: bool) !void {
+     const max_r: usize = if (k.q8_tc and !sigmoid) q8_tc_rows_max else fp8_rows_max;
+     if (rows == 0 or rows > max_r or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    if (w.q4) {
++        if (sigmoid or !k.q8_tc) return error.Inkling2Fp8Rows;
++        var a: cuda.Args = .{};
++        for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
++        for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
++        const f = if (out_bf16) k.q4a32_tc_bf16[@intFromBool(rows > 16)] else k.q4a32_tc_f32[@intFromBool(rows > 16)];
++        return goDep(k, f, s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
++    }
+     if (k.q8_tc and !sigmoid) {
+         var a: cuda.Args = .{};
+         for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
+@@ -480,13 +503,24 @@ pub fn q8Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, scale: u64,
+     try go(k.q8_rows, s, .{ .x = @intCast(n) }, 256, &a);
+ }
+ 
++/// Quantize bf16 [n, c] at `w` into asym group-32 INT4 `codes` [n, c / 2] and `__half2` `ms` [n, c / 32].
++pub fn q4a32Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, ms: u64, n: usize, c: usize) !void {
++    if (c % q8_group != 0) return error.Inkling2Fp8Rows;
++    const ng = c / q4_group;
++    var a: cuda.Args = .{};
++    for ([_]u64{ w, codes, ms }) |v| a.add(v);
++    a.add(int(n));
++    a.add(int(c));
++    try go(k.q4a32_rows, s, .{ .x = @intCast((n * ng + 7) / 8) }, 256, &a);
++}
++
+ /// `w` as bf16 [n, k] at `out` (code * scale, rounded once): a prompt GEMM's weight.
+ pub fn q8Expand(k: *const Kernels, s: cuda.Stream, w: Q8Linear, out: u64) !void {
+     const vecs: i64 = @intCast(@as(usize, w.n) * w.k / 16);
+     var a: cuda.Args = .{};
+     for ([_]u64{ w.codes, w.scale, out }) |v| a.add(v);
+     a.add(vecs);
+-    try go(k.q8_expand, s, .{ .x = @intCast(@divTrunc(vecs + 255, 256)) }, 256, &a);
++    try go(if (w.q4) k.q4a32_expand else k.q8_expand, s, .{ .x = @intCast(@divTrunc(vecs + 255, 256)) }, 256, &a);
+ }
+ 
+ /// Quantize bf16 [rows, c] -> E4M3 [rows, c] + Blackwell 128x4 swizzled UE8M0 scales (TF_INKLING2_PREFILL_MXFP8).
+@@ -498,13 +532,13 @@ pub fn bf16ToMxfp8(k: *const Kernels, s: cuda.Stream, x: u64, out: u64, sc: u64,
+     try go(k.bf16_to_mxfp8, s, .{ .x = @intCast((rows * c + 255) / 256) }, 256, &a);
+ }
+ 
+-/// Expand Q8 weight [n, k] directly -> E4M3 [n, k] + Blackwell 128x4 swizzled UE8M0 scales.
++/// Expand Q8 (or Q4a32) weight [n, k] directly -> E4M3 [n, k] + Blackwell 128x4 swizzled UE8M0 scales.
+ pub fn q8ToMxfp8(k: *const Kernels, s: cuda.Stream, w: Q8Linear, out: u64, sc: u64) !void {
+     var a: cuda.Args = .{};
+     for ([_]u64{ w.codes, w.scale, out, sc }) |v| a.add(v);
+     a.add(int(w.n));
+     a.add(int(w.k));
+-    try go(k.q8_to_mxfp8, s, .{ .x = @intCast((@as(usize, w.n) * w.k + 255) / 256) }, 256, &a);
++    try go(if (w.q4) k.q4a32_to_mxfp8 else k.q8_to_mxfp8, s, .{ .x = @intCast((@as(usize, w.n) * w.k + 255) / 256) }, 256, &a);
+ }
+ 
+ /// The router's picks and weights from fp32 sigmoid scores [rows, experts] and the selection bias.
+@@ -701,3 +735,15 @@ test "ops: the argument structs keep ops.cu's layouts" {
+     try std.testing.expectEqual(@as(usize, 9 * 8 + 2 * 8 + 7 * 4 + 4), @sizeOf(ConvArgs));
+     try std.testing.expectEqual(@as(usize, 32), @sizeOf(RewindSite));
+ }
++
++test "ops: q8dotSet and q8dot refuse Q4 weights when Q8_TC is off" {
++    var k: Kernels = undefined;
++    k.q8_tc = false;
++    const s: cuda.Stream = undefined;
++    const q4w: Q8Linear = .{ .codes = 0x1000, .scale = 0x2000, .n = 1536, .k = 4608, .q4 = true };
++    const calls = [_]Q8Call{.{ .x = 0x3000, .w = q4w, .out = 0x4000, .out_bf16 = true }};
++    try std.testing.expectError(error.Inkling2Fp8Rows, q8dotSet(&k, s, &calls));
++    try std.testing.expectError(error.Inkling2Fp8Rows, q8dot(&k, s, 0x3000, q4w, 0x4000, 1, true, false));
++    try std.testing.expectError(error.Inkling2Fp8Rows, q8dotCap(&k, s, 0x3000, q4w, 0x4000, 1, 30.0));
++    try std.testing.expectError(error.Inkling2Fp8Rows, q8dotTop1Cap(&k, s, 0x3000, q4w, 0x4000, 1, 1536, 0, 30.0));
++}
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 185843cc8..8f923ae3e 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -31,6 +31,7 @@ pub const Linear = union(enum) {
+ pub const Fp8Load = struct {
+     k: ?*const ops.Kernels = null,
+     dense: bool = false,
++    dense_q4: bool = false,
+     head: bool = false,
+ };
+ 
+@@ -94,6 +95,7 @@ pub const Weights = struct {
+     is_modelopt: bool = false, // ModelOpt NVFP4/MXFP8 routed experts (else EXL3)
+     bf16_dense: bool = false, // attention projections and head BF16: ModelOpt, or EXL3 experts alone
+     dense_fp8: bool = false, // TF_INKLING2_DENSE_FP8: the layers' projections are 8-bit (Linear.q8), no bf16 copy
++    dense_q4: bool = false, // TF_INKLING2_DENSE_Q4: q, gate and o use asymmetric group-32 INT4 (5.0 bpw)
+     head_fp8: bool = false, // TF_INKLING2_HEAD_FP8: the head is 8-bit (Linear.q8), no bf16 copy
+     padded_vocab: usize = 0,
+     embed: u64 = 0, // bf16 [vocab][hidden], whole on every rank
+@@ -173,10 +175,30 @@ pub const Weights = struct {
+         unreachable; // every Linear's bf16 rows came from put
+     }
+ 
+-    /// The layer's projections as 8-bit weights (TF_INKLING2_DENSE_FP8), their bf16 rows freed.
++    fn toQ4(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !Linear {
++        const b = switch (lin) {
++            .bf16 => |x| x,
++            else => return error.Inkling2Fp8Weights,
++        };
++        if (b.k % ops.q8_group != 0) return error.Inkling2Fp8Rows;
++        const codes: usize = (@as(usize, b.n) * (b.k / 2) + 255) / 256 * 256;
++        var buf = try cuda.DeviceBuffer.alloc(w.d, codes + @as(usize, b.n) * (b.k / ops.q4_group) * 4);
++        errdefer buf.free();
++        try ops.q4a32Rows(k, s, b.ptr, buf.ptr, buf.ptr + codes, b.n, b.k);
++        try s.synchronize();
++        try w.buffers.append(w.gpa, buf);
++        w.bytes += buf.len;
++        w.drop(b.ptr);
++        return .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k, .q4 = true } };
++    }
++
++    /// The layer's projections as 8-bit weights (TF_INKLING2_DENSE_FP8; q/gate/o as group-32 INT4 when TF_INKLING2_DENSE_Q4=1), their bf16 rows freed.
+     fn layerToQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, l: *Layer) !void {
+         const a = &l.attn;
+-        inline for (q8_order) |name| @field(a, name) = try w.toQ8(k, s, @field(a, name));
++        inline for (q8_order) |name| {
++            const use_q4 = w.dense_q4 and (comptime (std.mem.eql(u8, name, "q") or std.mem.eql(u8, name, "gate") or std.mem.eql(u8, name, "o")));
++            @field(a, name) = if (use_q4) try w.toQ4(k, s, @field(a, name)) else try w.toQ8(k, s, @field(a, name));
++        }
+     }
+ 
+     fn put(ctx: *anyopaque, bytes: []const u8) anyerror!u64 {
+@@ -439,6 +461,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+         std.log.warn("inkling2: TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8 take BF16 dense weights; this checkpoint keeps its own", .{});
+     } else {
+         w.dense_fp8 = f8.dense;
++        if (f8.dense and f8.dense_q4 and !f8.k.?.q8_tc) {
++            std.log.warn("inkling2: TF_INKLING2_DENSE_Q4=1 requires TF_INKLING2_Q8_TC=1 (sm_80+); falling back to Q8", .{});
++        }
++        w.dense_q4 = f8.dense and f8.dense_q4 and f8.k.?.q8_tc;
+         w.head_fp8 = f8.head;
+     }
+     const u = w.units();
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index fb23785a7..877aaf00e 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -186,6 +186,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DENSE_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: BF16 dense checkpoints load q, k, v, r, gate and o as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and free the bf16 copies; decode on 8-bit rows, prompt GEMMs on a bf16 expansion made a layer ahead; replaces TF_INKLING2_ATTN_FP8; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DENSE_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with TF_INKLING2_DENSE_FP8=1, lossy: quantize q, gate and o to asymmetric group-32 INT4 5.0 bpw while keeping k, v, r and head at Q8; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_HEAD_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: a BF16 checkpoint's head rows load as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and the bf16 copy is freed; the DSpark drafter keeps its own head; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 768 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels, fp32 sums in another order; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .inkling2, .kind = .u32, .forms = "2048 or 4096: the most rows one prompt pass takes (the prompt cache keeps states on a 2,048-row grid either way, and a pass stops at a mark the cache wants); unset or blank is 4096 when TF_INKLING2_EXL3_FAST=1 and every layer's EXL3 experts take the tiled prompt kernels, else 2048" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 7a4157d67..f32288f40 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -138,6 +138,8 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "1", .n = 1 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },

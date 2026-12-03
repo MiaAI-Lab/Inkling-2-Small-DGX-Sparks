@@ -1,0 +1,1872 @@
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index b92f99390..20d8fffad 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -7,6 +7,8 @@ namespace {
+ 
+ constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 5, C_HCA = 6, C_PEER = 7;  // ctrl words (C_NBYTES + slot, slots = 4)
+ constexpr int FLAG_STRIDE = 128;
++// Single-stripe fast path threshold: <= 16 KiB (1024 x 16B packs) uses stripe 0 only (must match roce_layout.zig).
++constexpr int SINGLE_STRIPE_MAX_PACKS = 1024;
+ // counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
+ constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
+ 
+@@ -44,6 +46,14 @@ __device__ __forceinline__ uint32_t arrive(uint32_t* p) {
+ }
+ __device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "memory"); }
+ __device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "memory"); }
++// Non-zero sequence ring (1..0xFFFFFFFF -> 1): skips 0 on u32 wrap so 0 stays reserved as "no error / unset".
++__device__ __forceinline__ uint32_t next_seq_u32(uint32_t prev) {
++    const uint32_t next = prev + 1u;
++    return next == 0u ? 1u : next;
++}
++__device__ __forceinline__ uint32_t error_tag_u32(uint32_t seq) {
++    return seq != 0u ? seq : 0xffffffffu;
++}
+ 
+ }  // namespace
+ 
+@@ -56,7 +66,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     uint32_t* stage = counters + 2 + klass;
+     uint32_t* tail = counters + 2 + K_CLASSES + klass;
+     if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+-    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+     const uint32_t slot = seq & 3u;
+     const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+ 
+@@ -64,23 +74,31 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     for (int i = at; i < packs; i += stride) mine[i] = in[i];
+     __syncthreads();
+     if (tid == 0) {  // 2. the doorbell, by the last block to stage
+-        fence_sys();
+-        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++        if (gridDim.x == 1) {
+             st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
+             fence_sys();
+             st_relaxed_sys(ctrl + C_SEQ, seq);
++        } else {
++            fence_sys();
++            if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++                st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
++                fence_sys();
++                st_relaxed_sys(ctrl + C_SEQ, seq);
++            }
+         }
+     }
+-    if (tid < peers * n_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    const int eff_stripes = (n_hca > 1 && packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
++    if (tid < peers * eff_stripes) {  // 3. every peer's active stripes: one thread a (peer, stripe) flag
++        const int p = tid / eff_stripes, h = tid - p * eff_stripes;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+             if (++polls >= spin_limit) {
++                const uint32_t err_tag = error_tag_u32(seq);
+                 st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+                 st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+-                st_relaxed_sys(ctrl + C_ERROR, seq);
+-                st_release_gpu(counters + K_POISON, seq);
++                st_relaxed_sys(ctrl + C_ERROR, err_tag);
++                st_release_gpu(counters + K_POISON, err_tag);
+                 break;
+             }
+         }
+@@ -97,11 +115,16 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+             }
+         }
+     }
+-    fence_gpu();  // 5. the epoch, by the last block to finish
+-    __syncthreads();
+-    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++    if (gridDim.x == 1) {  // 5. the epoch, by the single block (or last block to finish)
++        __syncthreads();
++        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    } else {
+         fence_gpu();
+-        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        __syncthreads();
++        if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++            fence_gpu();
++            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        }
+     }
+ }
+ 
+@@ -176,7 +199,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+     uint32_t* stage = counters + 2 + klass;
+     uint32_t* tail = counters + 2 + K_CLASSES + klass;
+     if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+-    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+     const uint32_t slot = seq & 3u;
+     const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+ 
+@@ -184,23 +207,31 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+     for (int i = at; i < packs; i += stride) mine[i] = in[i];
+     __syncthreads();
+     if (tid == 0) {
+-        fence_sys();
+-        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++        if (gridDim.x == 1) {
+             st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
+             fence_sys();
+             st_relaxed_sys(ctrl + C_SEQ, seq);
++        } else {
++            fence_sys();
++            if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++                st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
++                fence_sys();
++                st_relaxed_sys(ctrl + C_SEQ, seq);
++            }
+         }
+     }
+-    if (tid < peers * n_hca) {
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    const int eff_stripes = (n_hca > 1 && packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
++    if (tid < peers * eff_stripes) {
++        const int p = tid / eff_stripes, h = tid - p * eff_stripes;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+             if (++polls >= spin_limit) {
++                const uint32_t err_tag = error_tag_u32(seq);
+                 st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+                 st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+-                st_relaxed_sys(ctrl + C_ERROR, seq);
+-                st_release_gpu(counters + K_POISON, seq);
++                st_relaxed_sys(ctrl + C_ERROR, err_tag);
++                st_release_gpu(counters + K_POISON, err_tag);
+                 break;
+             }
+         }
+@@ -211,11 +242,16 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+             out[i] = reduce_bf16x8(in[i], rank, world, i, recv, slot, slot_bytes);
+         }
+     }
+-    fence_gpu();
+-    __syncthreads();
+-    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++    if (gridDim.x == 1) {
++        __syncthreads();
++        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    } else {
+         fence_gpu();
+-        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        __syncthreads();
++        if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++            fence_gpu();
++            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        }
+     }
+ }
+ 
+@@ -230,7 +266,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+     uint32_t* stage = counters + 2 + klass;
+     uint32_t* tail = counters + 2 + K_CLASSES + klass;
+     if (ld_relaxed_gpu(counters + K_POISON) != 0u) return;
+-    const uint32_t seq = ld_relaxed_gpu(counters + K_EPOCH) + 1u;
++    const uint32_t seq = next_seq_u32(ld_relaxed_gpu(counters + K_EPOCH));
+     const uint32_t slot = seq & 3u;
+     const int at = blockIdx.x * blockDim.x + tid, stride = gridDim.x * blockDim.x;
+ 
+@@ -240,23 +276,31 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+     }
+     __syncthreads();
+     if (tid == 0) {
+-        fence_sys();
+-        if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++        if (gridDim.x == 1) {
+             st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
+             fence_sys();
+             st_relaxed_sys(ctrl + C_SEQ, seq);
++        } else {
++            fence_sys();
++            if ((arrive(stage) + 1u) % gridDim.x == 0u) {
++                st_relaxed_sys(ctrl + C_NBYTES + slot, (uint32_t)packs * 16u);
++                fence_sys();
++                st_relaxed_sys(ctrl + C_SEQ, seq);
++            }
+         }
+     }
+-    if (tid < peers * n_hca) {
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    const int eff_stripes = (n_hca > 1 && packs <= SINGLE_STRIPE_MAX_PACKS) ? 1 : n_hca;
++    if (tid < peers * eff_stripes) {
++        const int p = tid / eff_stripes, h = tid - p * eff_stripes;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+             if (++polls >= spin_limit) {
++                const uint32_t err_tag = error_tag_u32(seq);
+                 st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+                 st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+-                st_relaxed_sys(ctrl + C_ERROR, seq);
+-                st_release_gpu(counters + K_POISON, seq);
++                st_relaxed_sys(ctrl + C_ERROR, err_tag);
++                st_release_gpu(counters + K_POISON, err_tag);
+                 break;
+             }
+         }
+@@ -267,10 +311,15 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+             out[i] = reduce_bf16x8(ld_relaxed_sys4(mine + i), rank, world, i, recv, slot, slot_bytes);
+         }
+     }
+-    fence_gpu();
+-    __syncthreads();
+-    if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++    if (gridDim.x == 1) {
++        __syncthreads();
++        if (tid == 0 && ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++    } else {
+         fence_gpu();
+-        if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        __syncthreads();
++        if (tid == 0 && (arrive(tail) + 1u) % gridDim.x == 0u) {
++            fence_gpu();
++            if (ld_relaxed_sys(ctrl + C_ERROR) == 0u) st_release_gpu(counters + K_EPOCH, seq);
++        }
+     }
+ }
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 147ea9baf..b819a4ea4 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -25,14 +25,32 @@ pub const firstUnreachable = layout.firstUnreachable;
+ 
+ const max_peers = max_world - 1;
+ const send_depth = 256;
++const min_inline_data: u32 = 16; // minimum QP inline capacity required for 12B flags, 8B tail/ACKs, and 4B probes
++const cq_drain_batch: u32 = 8; // lazy CQ drain cadence (also drains on backpressure watermark and idle)
+ const port_num: u8 = 1;
+ const threads = 512;
+ const max_blocks = 8; // the largest grid; smaller shards launch fewer (a power of two)
+ const classes = 4; // grid size classes 1, 2, 4, 8 (each its own arrival counters)
+ const idle_spins: u64 = 20_000_000; // doorbell polls before the proxy naps between them (a model's gaps are short)
++const mbox_idle_spins: u64 = 2_000_000; // host mailbox spin iterations before napping
++const mbox_flush_timeout_ns: u64 = 500 * std.time.ns_per_ms; // bounded wait for follower terminal ACKs on Kind.end
++const mbox_drain_timeout_ns: u64 = 2000 * std.time.ns_per_ms; // bounded wait for proxy CQ drain on flush
+ const spin_limit: u32 = 100_000_000; // the kernel's flag polls before it gives up and poisons the exchange
+ const probe_naps: u32 = 250_000; // 20 us naps a connect probe waits for every peer's token (about 5 s) before refusing
+ 
++/// Advance a collective u32 sequence skipping 0 on wrap (1..0xFFFFFFFF -> 1); matches roce_gather.cu next_seq_u32.
++fn nextSeq(prev: u32) u32 {
++    const n = prev +% 1;
++    return if (n == 0) 1 else n;
++}
++
++fn monotonicNs() u64 {
++    if (@import("builtin").os.tag == .windows) return 0;
++    var ts: platform.c.timespec = undefined;
++    if (platform.c.clock_gettime(platform.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
++    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
++}
++
+ pub const Error = error{ VerbsUnavailable, NoHca, HcaFailed, PeerRefused, PeerUnreachable, ProxyFailed, ExchangeTimedOut, Misaligned };
+ 
+ /// Whether TF_ROCE's `value` asks for this path at `world` ranks: two unless it is 0, three or more only when it is 1.
+@@ -77,9 +95,21 @@ const Hca = struct {
+     gid_index: c_int = 0,
+     lid: u16 = 0,
+     mtu: u32 = 0,
++    max_inline: u32 = 16, // negotiated max inline payload supported by this HCA's QPs
+     outstanding: u32 = 0, // signalled writes posted on this HCA's queue pairs and not yet drained
+ };
+ 
++const ProxyState = struct {
++    relay_seq0: u32 = 0, // stripe 0 arrives on every collective seq (1..0xFFFFFFFF -> 1)
++    relay_done: [verbs.max_hcas][slots]u32 = @splat(@splat(0)), // per-slot last relayed seq for stripe >= 1
++    mbox_tx_sent: u64 = 0, // rank 0: last mbox_tx seq posted to direct peers
++    mbox_relay_seq: u64 = 0, // ring relay rank (rg.ccw == 0): last mbox_rx seq relayed to rg.cw
++    mbox_ack_sent: u64 = 0, // follower: last mbox_ack_tx seq sent toward rank 0
++    mbox_ack_relayed: u64 = 0, // ring ack relay rank (rg.cw == 0): last far-rank ack relayed to rank 0
++    mbox_flush_acked: u64 = 0, // last mbox_flush_req satisfied with all CQs drained
++    posted_since_drain: u32 = 0,
++};
++
+ pub const Gather = struct {
+     gpa: std.mem.Allocator,
+     d: *const Driver,
+@@ -108,6 +138,18 @@ pub const Gather = struct {
+     thread: ?std.Thread = null,
+     err: [256]u8 = @splat(0),
+     gathers: u64 = 0,
++    // Host-only RoCE control mailbox (follow.zig <= 384 B control envelopes, zero GPU sync):
++    mbox_tx_seq: std.atomic.Value(u64) = .init(0), // rank 0 main -> proxy
++    mbox_tx_done: std.atomic.Value(u64) = .init(0), // rank 0 proxy -> main
++    mbox_relay_done: std.atomic.Value(u64) = .init(0), // ring relay rank (rg.ccw == 0) proxy -> main
++    mbox_ack_tx: std.atomic.Value(u64) = .init(0), // follower main -> proxy
++    mbox_ack_done: std.atomic.Value(u64) = .init(0), // follower proxy -> main (own ACK posted)
++    mbox_ack_relay_done: std.atomic.Value(u64) = .init(0), // ring ACK relay rank (rg.cw == 0) proxy -> main
++    mbox_flush_req: std.atomic.Value(u64) = .init(0), // main -> proxy: request CQ drain of all outstanding WRs
++    mbox_flush_ack: std.atomic.Value(u64) = .init(0), // proxy -> main: CQ drain completed with 0 outstanding WRs
++    mbox_next_tx: u64 = 0, // rank 0 main thread only
++    mbox_min_acked: u64 = 0, // rank 0 main thread only
++    mbox_rx_seq: u64 = 0, // follower main thread only
+ 
+     pub const TopoReport = struct {
+         ring: bool = false,
+@@ -292,11 +334,32 @@ pub const Gather = struct {
+             g.fail("{s}: registering the pinned region failed", .{name});
+             return error.HcaFailed;
+         };
+-        // one completion queue an HCA: post() keeps at most send_depth / 4 signalled writes outstanding
++        // one completion queue an HCA: post() keeps at most send_depth / 4 signalled chains (= send_depth / 2 WRs) outstanding
+         hca.cq = a.ibv_create_cq(hca.ctx.?, send_depth, null, null, 0) orelse return error.HcaFailed;
++        try g.createPeerQps(hca, name);
++    }
++
++    /// Create one RC QP per peer on `hca`, negotiating max_inline_data and failing cleanly if < 16 B.
++    fn createPeerQps(g: *Gather, hca: *Hca, name: []const u8) !void {
++        const a = &g.api;
++        const inline_tries = [_]u32{ 512, 256, 64, min_inline_data };
+         for (0..g.world - 1) |p| { // one RC queue pair a peer, every peer's writes on their own connection
+-            var attr: verbs.QpInitAttr = .{ .send_cq = hca.cq, .recv_cq = hca.cq, .qp_type = verbs.qpt_rc, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 16 } };
+-            hca.qp[p] = a.ibv_create_qp(hca.pd.?, &attr) orelse return error.HcaFailed;
++            var created: ?*verbs.Qp = null;
++            var actual_inline: u32 = 0;
++            for (inline_tries) |want_inline| {
++                var attr: verbs.QpInitAttr = .{ .send_cq = hca.cq, .recv_cq = hca.cq, .qp_type = verbs.qpt_rc, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = want_inline } };
++                if (a.ibv_create_qp(hca.pd.?, &attr)) |q| {
++                    created = q;
++                    actual_inline = attr.cap.max_inline_data;
++                    break;
++                }
++            }
++            hca.qp[p] = created orelse return error.HcaFailed;
++            if (actual_inline < min_inline_data) {
++                g.fail("{s}: QP max_inline_data {d} < {d} required for inline flags/ACKs", .{ name, actual_inline, min_inline_data });
++                return error.HcaFailed;
++            }
++            hca.max_inline = if (p == 0) actual_inline else @min(hca.max_inline, actual_inline);
+             var init_attr: verbs.QpAttr = .{ .qp_state = verbs.qps_init, .port_num = port_num, .qp_access_flags = verbs.access_remote_write };
+             if (a.ibv_modify_qp(hca.qp[p].?, &init_attr, verbs.qp_state | verbs.qp_pkey_index | verbs.qp_port | verbs.qp_access_flags) != 0) return error.HcaFailed;
+         }
+@@ -401,23 +464,39 @@ pub const Gather = struct {
+         return @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.ctrl));
+     }
+ 
++    fn mboxAckPtr(g: *Gather, rank: usize) *u64 {
++        return @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.mboxAckAt(rank)));
++    }
++
+     fn drain(g: *Gather, h: usize) !void {
+         const x = &g.hcas[h];
++        if (x.outstanding == 0) return;
+         var wc: [32]verbs.Wc = undefined;
+-        const n = verbs.opsCall(verbs.PollCq, x.ctx.?, verbs.ops_poll_cq)(x.cq.?, wc.len, &wc);
+-        if (n < 0) return error.ProxyFailed;
+-        for (wc[0..@intCast(n)]) |w| {
+-            if (w.status != 0) {
+-                const why = g.api.ibv_wc_status_str(w.status) orelse "?";
+-                g.fail("RDMA write on HCA {d} to rank {d} failed: {s} (vendor 0x{x}, seq {d})", .{ h, w.wr_id, std.mem.span(why), w.vendor_err, g.last_seq });
+-                return error.ProxyFailed;
++        while (x.outstanding > 0) {
++            const n = verbs.opsCall(verbs.PollCq, x.ctx.?, verbs.ops_poll_cq)(x.cq.?, wc.len, &wc);
++            if (n < 0) return error.ProxyFailed;
++            if (n == 0) break;
++            for (wc[0..@intCast(n)]) |w| {
++                if (w.status != 0) {
++                    const why = g.api.ibv_wc_status_str(w.status) orelse "?";
++                    g.fail("RDMA write on HCA {d} to rank {d} failed: {s} (vendor 0x{x}, seq {d})", .{ h, w.wr_id, std.mem.span(why), w.vendor_err, g.last_seq });
++                    return error.ProxyFailed;
++                }
++                x.outstanding -= 1;
+             }
+-            x.outstanding -= 1;
++            if (n < wc.len) break;
+         }
+     }
+ 
+-    /// One sequence's shard to every direct peer: a stripe at a time, then its 12-byte inline flag {seq, nbytes, seq}.
+-    fn post(g: *Gather, seq: u32, nbytes: u32) !void {
++    fn drainAll(g: *Gather) !void {
++        for (0..g.n_hca) |h| {
++            if (g.hcas[h].outstanding > 0) try g.drain(h);
++        }
++    }
++
++    /// One sequence's shard to every direct peer: single full-width stripe for <= 16 KiB, else striped across rails.
++    /// Does not immediately poll CQs (lazy batched CQ draining runs in proxyStep). Returns count of WRs posted.
++    fn post(g: *Gather, seq: u32, nbytes: u32) !u32 {
+         if (nbytes == 0 or nbytes % 16 != 0 or nbytes > g.layout.slot_bytes) {
+             g.fail("bad shard size {d} at seq {d}", .{ nbytes, seq });
+             return error.ProxyFailed;
+@@ -426,24 +505,28 @@ pub const Gather = struct {
+         const peers: u32 = @as(u32, g.world) - 1;
+         const base = @intFromPtr(g.region.bytes.ptr);
+         const packs = nbytes / 16;
++        const eff_stripes = layout.effectiveStripes(g.plan.stripes, nbytes);
+         const flag_payload: [3]u32 = .{ seq, nbytes, seq };
+         var offset: u64 = 0;
+-        for (0..g.plan.stripes) |s| {
++        var posted: u32 = 0;
++        for (0..eff_stripes) |s| {
+             for (0..g.n_hca) |h| if (roce_pairs.uses(&g.plan, s, h)) while (g.hcas[h].outstanding + peers > send_depth / 4) {
+                 try g.drain(h);
+                 if (!g.running.load(.monotonic)) return error.ProxyFailed;
+             };
+-            var n = packs / g.plan.stripes;
+-            if (s < packs % g.plan.stripes) n += 1;
++            var n = packs / eff_stripes;
++            if (s < packs % eff_stripes) n += 1;
+             const bytes: u32 = n * 16;
+             for (0..g.world) |r| if (r != g.rank and s < g.plan.pairs[r].n) {
+                 const p = peerIndex(g.rank, r);
+                 const me = peerIndex(r, g.rank);
+                 const x = &g.hcas[g.plan.pairs[r].mine[s]];
++                std.debug.assert(x.max_inline >= 12);
++                const data_inline: u32 = if (bytes <= x.max_inline) verbs.send_inline else 0;
+                 var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&flag_payload), .length = 12, .lkey = 0 };
+                 var flag: verbs.SendWr = .{ .wr_id = r, .sg_list = &flag_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = verbs.send_signaled | verbs.send_inline, .remote_addr = g.peer_addr[p] + g.layout.flagAt(slot, me, s, g.plan.stripes), .rkey = g.peer_rkey[p][s] };
+                 var data_sge: verbs.Sge = .{ .addr = base + g.layout.send + slot * g.layout.slot_bytes + offset, .length = bytes, .lkey = x.mr.?.lkey };
+-                var data: verbs.SendWr = .{ .wr_id = r, .next = &flag, .sg_list = &data_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .remote_addr = g.peer_addr[p] + g.layout.recvAt(slot, me) + offset, .rkey = g.peer_rkey[p][s] };
++                var data: verbs.SendWr = .{ .wr_id = r, .next = &flag, .sg_list = &data_sge, .num_sge = 1, .opcode = verbs.wr_rdma_write, .send_flags = data_inline, .remote_addr = g.peer_addr[p] + g.layout.recvAt(slot, me) + offset, .rkey = g.peer_rkey[p][s] };
+                 var bad: ?*verbs.SendWr = null;
+                 const first: *verbs.SendWr = if (bytes != 0) &data else &flag;
+                 const rc = verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[p].?, first, &bad);
+@@ -452,18 +535,25 @@ pub const Gather = struct {
+                     return error.ProxyFailed;
+                 }
+                 x.outstanding += 1;
++                posted += 1;
+             };
+             offset += bytes;
+         }
+-        for (0..g.n_hca) |h| try g.drain(h);
++        return posted;
+     }
+ 
+     /// Zero-copy relay of stripe `st` of `src`'s shard (already landed in our recv slot) to `dst` (where `src` is `dst`'s far peer).
++    /// Handles both single-stripe (<= 16 KiB, st == 0) and dual-stripe (> 16 KiB) layouts without immediate CQ polling.
+     fn postRelay(g: *Gather, seq: u32, nbytes: u32, src: u8, dst: u8, st: usize) !void {
+         if (nbytes == 0 or nbytes % 16 != 0 or nbytes > g.layout.slot_bytes) {
+             g.fail("bad relay shard size {d} at seq {d} from rank {d}", .{ nbytes, seq, src });
+             return error.ProxyFailed;
+         }
++        const eff_stripes = layout.effectiveStripes(g.plan.stripes, nbytes);
++        if (st >= eff_stripes) {
++            g.fail("unexpected relay stripe {d} for {d}B (eff_stripes={d}) at seq {d}", .{ st, nbytes, eff_stripes, seq });
++            return error.ProxyFailed;
++        }
+         const slot: usize = seq & (slots - 1);
+         const dst_p = peerIndex(g.rank, dst);
+         const src_p = peerIndex(g.rank, src);
+@@ -475,13 +565,15 @@ pub const Gather = struct {
+             if (!g.running.load(.monotonic)) return error.ProxyFailed;
+         }
+         const packs = nbytes / 16;
+-        const base_packs = packs / g.plan.stripes;
+-        const rem = packs % g.plan.stripes;
++        const base_packs = packs / eff_stripes;
++        const rem = packs % eff_stripes;
+         const n = base_packs + @intFromBool(st < rem);
+         const bytes: u32 = n * 16;
+         const offset: u64 = (@as(u64, st) * base_packs + @min(@as(u64, st), rem)) * 16;
+         const base = @intFromPtr(g.region.bytes.ptr);
+         const flag_payload: [3]u32 = .{ seq, nbytes, seq };
++        std.debug.assert(x.max_inline >= 12);
++        const data_inline: u32 = if (bytes <= x.max_inline) verbs.send_inline else 0;
+         var flag_sge: verbs.Sge = .{ .addr = @intFromPtr(&flag_payload), .length = 12, .lkey = 0 };
+         var flag: verbs.SendWr = .{
+             .wr_id = dst,
+@@ -503,6 +595,7 @@ pub const Gather = struct {
+             .sg_list = &data_sge,
+             .num_sge = 1,
+             .opcode = verbs.wr_rdma_write,
++            .send_flags = data_inline,
+             .remote_addr = g.peer_addr[dst_p] + g.layout.recvAt(slot, src_at_dst) + offset,
+             .rkey = g.peer_rkey[dst_p][st],
+         };
+@@ -514,70 +607,535 @@ pub const Gather = struct {
+             return error.ProxyFailed;
+         }
+         x.outstanding += 1;
+-        try g.drain(h);
+     }
+ 
+-    /// The proxy: spins on the doorbell (and on a 4-node ring, on direct neighbors' stripe flags for 2-hop zero-copy relay).
++    /// Rank 0 proxy: RDMA-write control mailbox slot `slot` to every direct peer (CW+CCW on ring, all peers on mesh)
++    /// as a 2-WR RC chain: WR 1 writes [0..400) (head+len+payload), WR 2 commits the 8B inline tail at [400..408)
++    /// strictly after WR 1 completes on the RC QP (1 doorbell, <= 2 SQ WRs, 1 CQE).
++    fn postMboxTx(g: *Gather, slot: usize) !u32 {
++        const base = @intFromPtr(g.region.bytes.ptr);
++        const peers: u32 = @as(u32, g.world) - 1;
++        var posted: u32 = 0;
++        for (0..g.world) |r| if (r != g.rank and g.plan.pairs[r].n > 0) {
++            const p = peerIndex(g.rank, r);
++            const h = g.plan.pairs[r].mine[0];
++            const x = &g.hcas[h];
++            while (x.outstanding + peers > send_depth / 4) {
++                try g.drain(h);
++                if (!g.running.load(.monotonic)) return error.ProxyFailed;
++            }
++            std.debug.assert(x.max_inline >= 12);
++            const src_base = base + g.layout.mboxTxAt(slot);
++            const dst_base = g.peer_addr[p] + g.layout.mboxRxAt(slot);
++            const body_inline: u32 = if (layout.mbox_tail_off <= x.max_inline) verbs.send_inline else 0;
++            var tail_sge: verbs.Sge = .{ .addr = src_base + layout.mbox_tail_off, .length = 8, .lkey = x.mr.?.lkey };
++            var tail_wr: verbs.SendWr = .{
++                .wr_id = r,
++                .sg_list = &tail_sge,
++                .num_sge = 1,
++                .opcode = verbs.wr_rdma_write,
++                .send_flags = verbs.send_signaled | verbs.send_inline,
++                .remote_addr = dst_base + layout.mbox_tail_off,
++                .rkey = g.peer_rkey[p][0],
++            };
++            var body_sge: verbs.Sge = .{ .addr = src_base, .length = layout.mbox_tail_off, .lkey = x.mr.?.lkey };
++            var body_wr: verbs.SendWr = .{
++                .wr_id = r,
++                .next = &tail_wr,
++                .sg_list = &body_sge,
++                .num_sge = 1,
++                .opcode = verbs.wr_rdma_write,
++                .send_flags = body_inline,
++                .remote_addr = dst_base,
++                .rkey = g.peer_rkey[p][0],
++            };
++            var bad: ?*verbs.SendWr = null;
++            const rc = verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[p].?, &body_wr, &bad);
++            if (rc != 0) {
++                g.fail("ibv_post_send (mbox to rank {d}): {d}", .{ r, rc });
++                return error.ProxyFailed;
++            }
++            x.outstanding += 1;
++            posted += 1;
++        };
++        return posted;
++    }
++
++    /// Ring relay proxy (`rg.ccw == 0`): forward control mailbox slot `slot` from mbox_rx to `dst` (`rg.cw`)
++    /// using the same 2-WR RC chain ([0..400) body -> [400..408) 8B inline tail commit).
++    fn postMboxRelay(g: *Gather, slot: usize, dst: u8) !void {
++        const base = @intFromPtr(g.region.bytes.ptr);
++        const dst_p = peerIndex(g.rank, dst);
++        const h = g.plan.pairs[dst].mine[0];
++        const x = &g.hcas[h];
++        while (x.outstanding + 2 > send_depth / 4) {
++            try g.drain(h);
++            if (!g.running.load(.monotonic)) return error.ProxyFailed;
++        }
++        std.debug.assert(x.max_inline >= 12);
++        const src_base = base + g.layout.mboxRxAt(slot);
++        const dst_base = g.peer_addr[dst_p] + g.layout.mboxRxAt(slot);
++        const body_inline: u32 = if (layout.mbox_tail_off <= x.max_inline) verbs.send_inline else 0;
++        var tail_sge: verbs.Sge = .{ .addr = src_base + layout.mbox_tail_off, .length = 8, .lkey = x.mr.?.lkey };
++        var tail_wr: verbs.SendWr = .{
++            .wr_id = dst,
++            .sg_list = &tail_sge,
++            .num_sge = 1,
++            .opcode = verbs.wr_rdma_write,
++            .send_flags = verbs.send_signaled | verbs.send_inline,
++            .remote_addr = dst_base + layout.mbox_tail_off,
++            .rkey = g.peer_rkey[dst_p][0],
++        };
++        var body_sge: verbs.Sge = .{ .addr = src_base, .length = layout.mbox_tail_off, .lkey = x.mr.?.lkey };
++        var body_wr: verbs.SendWr = .{
++            .wr_id = dst,
++            .next = &tail_wr,
++            .sg_list = &body_sge,
++            .num_sge = 1,
++            .opcode = verbs.wr_rdma_write,
++            .send_flags = body_inline,
++            .remote_addr = dst_base,
++            .rkey = g.peer_rkey[dst_p][0],
++        };
++        var bad: ?*verbs.SendWr = null;
++        const rc = verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[dst_p].?, &body_wr, &bad);
++        if (rc != 0) {
++            g.fail("ibv_post_send (mbox relay to rank {d}): {d}", .{ dst, rc });
++            return error.ProxyFailed;
++        }
++        x.outstanding += 1;
++    }
++
++    /// Follower proxy: send 8-byte inline credit ACK toward rank 0 (direct if neighbor/mesh, or via rg.cw if ring far rank).
++    fn postMboxAck(g: *Gather, ack_seq: u64) !void {
++        const dst: usize = if (g.ring) |rg| (if (rg.far == 0) rg.cw else 0) else 0;
++        const dst_p = peerIndex(g.rank, dst);
++        const h = g.plan.pairs[dst].mine[0];
++        const x = &g.hcas[h];
++        while (x.outstanding + 2 > send_depth / 4) {
++            try g.drain(h);
++            if (!g.running.load(.monotonic)) return error.ProxyFailed;
++        }
++        std.debug.assert(x.max_inline >= 12);
++        @atomicStore(u64, g.mboxAckPtr(g.rank), ack_seq, .release);
++        const base = @intFromPtr(g.region.bytes.ptr);
++        var sge: verbs.Sge = .{ .addr = base + g.layout.mboxAckAt(g.rank), .length = 8, .lkey = x.mr.?.lkey };
++        var wr: verbs.SendWr = .{
++            .wr_id = dst,
++            .sg_list = &sge,
++            .num_sge = 1,
++            .opcode = verbs.wr_rdma_write,
++            .send_flags = verbs.send_signaled | verbs.send_inline,
++            .remote_addr = g.peer_addr[dst_p] + g.layout.mboxAckAt(g.rank),
++            .rkey = g.peer_rkey[dst_p][0],
++        };
++        var bad: ?*verbs.SendWr = null;
++        const rc = verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[dst_p].?, &wr, &bad);
++        if (rc != 0) {
++            g.fail("ibv_post_send (mbox ack to rank {d}): {d}", .{ dst, rc });
++            return error.ProxyFailed;
++        }
++        x.outstanding += 1;
++    }
++
++    /// Ring ACK relay proxy (`rg.cw == 0`): forward far rank's 8-byte inline credit ACK to rank 0.
++    fn postMboxAckRelay(g: *Gather, src_rank: usize) !void {
++        const dst: usize = 0;
++        const dst_p = peerIndex(g.rank, dst);
++        const h = g.plan.pairs[dst].mine[0];
++        const x = &g.hcas[h];
++        while (x.outstanding + 2 > send_depth / 4) {
++            try g.drain(h);
++            if (!g.running.load(.monotonic)) return error.ProxyFailed;
++        }
++        std.debug.assert(x.max_inline >= 12);
++        const base = @intFromPtr(g.region.bytes.ptr);
++        var sge: verbs.Sge = .{ .addr = base + g.layout.mboxAckAt(src_rank), .length = 8, .lkey = x.mr.?.lkey };
++        var wr: verbs.SendWr = .{
++            .wr_id = dst,
++            .sg_list = &sge,
++            .num_sge = 1,
++            .opcode = verbs.wr_rdma_write,
++            .send_flags = verbs.send_signaled | verbs.send_inline,
++            .remote_addr = g.peer_addr[dst_p] + g.layout.mboxAckAt(src_rank),
++            .rkey = g.peer_rkey[dst_p][0],
++        };
++        var bad: ?*verbs.SendWr = null;
++        const rc = verbs.opsCall(verbs.PostSend, x.ctx.?, verbs.ops_post_send)(x.qp[dst_p].?, &wr, &bad);
++        if (rc != 0) {
++            g.fail("ibv_post_send (mbox ack relay rank {d} -> 0): {d}", .{ src_rank, rc });
++            return error.ProxyFailed;
++        }
++        x.outstanding += 1;
++    }
++
++    /// One iteration of the proxy hot loop:
++    /// 1. Poll incoming 1-hop ring relays (collective stripes + control mailbox) FIRST for sub-us hop-2 forwarding.
++    /// 2. Service local control mailbox TX / ACK / ACK-relay.
++    /// 3. Poll GPU collective doorbell and post local shard.
++    /// 4. Lazily batch CQ drains every `cq_drain_batch` posted ops (with backpressure drain inside post* helpers).
++    fn proxyStep(g: *Gather, st: *ProxyState) !bool {
++        var did_work = false;
++
++        // 1. Poll incoming ring relays FIRST so hop-2 forwards launch immediately before local work or CQ drains.
++        if (g.ring) |rg| {
++            // 1a. Stripe 0 arrives on every collective seq (both single-stripe <= 16 KiB and dual-stripe > 16 KiB).
++            if (g.plan.stripes > 0) {
++                const src: u8 = rg.ccw;
++                const dst: u8 = rg.cw;
++                const src_p = peerIndex(g.rank, src);
++                while (true) {
++                    const next_s = nextSeq(st.relay_seq0);
++                    const slot = next_s & (slots - 1);
++                    const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.flagAt(slot, src_p, 0, g.plan.stripes)));
++                    if (@atomicLoad(u32, &fptr[2], .acquire) != next_s) break;
++                    if (@atomicLoad(u32, &fptr[0], .acquire) != next_s) break;
++                    const f_nbytes = @atomicLoad(u32, &fptr[1], .monotonic);
++                    try g.postRelay(next_s, f_nbytes, src, dst, 0);
++                    st.relay_seq0 = next_s;
++                    st.posted_since_drain += 1;
++                    did_work = true;
++                }
++            }
++            // 1b. Stripes >= 1 arrive only for > 16 KiB dual-stripe calls: scan all 4 slots in ascending seq order.
++            var stripe: usize = 1;
++            while (stripe < g.plan.stripes) : (stripe += 1) {
++                const src: u8 = if (stripe % 2 == 0) rg.ccw else rg.cw;
++                const dst: u8 = if (stripe % 2 == 0) rg.cw else rg.ccw;
++                const src_p = peerIndex(g.rank, src);
++                while (true) {
++                    var best_seq: u32 = 0;
++                    var best_slot: usize = 0;
++                    var best_nbytes: u32 = 0;
++                    var found = false;
++                    for (0..slots) |slot| {
++                        const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.flagAt(slot, src_p, stripe, g.plan.stripes)));
++                        const f2 = @atomicLoad(u32, &fptr[2], .acquire);
++                        if (f2 == 0 or f2 == st.relay_done[stripe][slot]) continue;
++                        const f0 = @atomicLoad(u32, &fptr[0], .acquire);
++                        if (f0 != f2) continue;
++                        if (!found or @as(i32, @bitCast(f2 -% best_seq)) < 0) {
++                            found = true;
++                            best_seq = f2;
++                            best_slot = slot;
++                            best_nbytes = @atomicLoad(u32, &fptr[1], .monotonic);
++                        }
++                    }
++                    if (!found) break;
++                    try g.postRelay(best_seq, best_nbytes, src, dst, stripe);
++                    st.relay_done[stripe][best_slot] = best_seq;
++                    st.posted_since_drain += 1;
++                    did_work = true;
++                }
++            }
++            // 1c. Incoming control mailbox forward relay (only the rank whose ccw == 0 relays to cw == far).
++            if (rg.ccw == 0) {
++                while (true) {
++                    const next_m = st.mbox_relay_seq + 1;
++                    const slot: usize = @intCast(next_m & (layout.mbox_slots - 1));
++                    const base = g.region.bytes.ptr + g.layout.mboxRxAt(slot);
++                    const head_p: *const u64 = @ptrCast(@alignCast(base));
++                    const tail_p: *const u64 = @ptrCast(@alignCast(base + layout.mbox_tail_off));
++                    if (@atomicLoad(u64, tail_p, .acquire) != next_m) break;
++                    if (@atomicLoad(u64, head_p, .acquire) != next_m) break;
++                    try g.postMboxRelay(slot, rg.cw);
++                    st.mbox_relay_seq = next_m;
++                    g.mbox_relay_done.store(next_m, .release);
++                    st.posted_since_drain += 1;
++                    did_work = true;
++                }
++            }
++        }
++
++        // 2. Host-only control mailbox TX (rank 0) and credit ACKs / ACK relay (followers).
++        if (g.rank == 0) {
++            const tx_target = g.mbox_tx_seq.load(.acquire);
++            while (st.mbox_tx_sent < tx_target) {
++                const next_m = st.mbox_tx_sent + 1;
++                const slot: usize = @intCast(next_m & (layout.mbox_slots - 1));
++                const posted = try g.postMboxTx(slot);
++                st.mbox_tx_sent = next_m;
++                g.mbox_tx_done.store(next_m, .release);
++                st.posted_since_drain += posted;
++                did_work = true;
++            }
++        } else {
++            const ack_target = g.mbox_ack_tx.load(.acquire);
++            if (ack_target > st.mbox_ack_sent) {
++                try g.postMboxAck(ack_target);
++                st.mbox_ack_sent = ack_target;
++                g.mbox_ack_done.store(ack_target, .release);
++                st.posted_since_drain += 1;
++                did_work = true;
++            }
++            if (g.ring) |rg| if (rg.cw == 0) {
++                const far_ack = @atomicLoad(u64, g.mboxAckPtr(rg.ccw), .acquire);
++                if (far_ack > st.mbox_ack_relayed) {
++                    try g.postMboxAckRelay(rg.ccw);
++                    st.mbox_ack_relayed = far_ack;
++                    g.mbox_ack_relay_done.store(far_ack, .release);
++                    st.posted_since_drain += 1;
++                    did_work = true;
++                }
++            };
++        }
++
++        // 3. Poll local GPU collective doorbell and post local shard (non-zero sequence ring 1..0xFFFFFFFF -> 1).
++        const c = g.ctrl();
++        const seq = @atomicLoad(u32, &c[layout.c_seq], .acquire);
++        if (seq != g.last_seq) {
++            did_work = true;
++            var steps: u32 = 0;
++            var probe_s = g.last_seq;
++            while (probe_s != seq and steps <= slots) {
++                probe_s = nextSeq(probe_s);
++                steps += 1;
++            }
++            if (probe_s != seq or steps > slots) {
++                g.fail("the doorbell skipped sequences (last {d}, now {d})", .{ g.last_seq, seq });
++                return error.ProxyFailed;
++            }
++            var s = g.last_seq;
++            for (0..steps) |_| {
++                s = nextSeq(s);
++                const nbytes = @atomicLoad(u32, &c[layout.c_nbytes + (s & (slots - 1))], .acquire);
++                const posted = try g.post(s, nbytes);
++                g.last_seq = s;
++                st.posted_since_drain += posted;
++            }
++        }
++
++        // 4. Lazy batched CQ drain (plus immediate drain when mboxFlush requests completion confirmation).
++        const flush_req = g.mbox_flush_req.load(.acquire);
++        const want_flush = flush_req > st.mbox_flush_acked;
++        if (st.posted_since_drain >= cq_drain_batch or want_flush) {
++            try g.drainAll();
++            st.posted_since_drain = 0;
++            if (want_flush) {
++                var rem: u32 = 0;
++                for (0..g.n_hca) |h| rem += g.hcas[h].outstanding;
++                const mbox_caught_up = if (g.rank == 0)
++                    st.mbox_tx_sent >= g.mbox_tx_seq.load(.acquire)
++                else
++                    st.mbox_ack_sent >= g.mbox_ack_tx.load(.acquire);
++                if (rem == 0 and mbox_caught_up) {
++                    st.mbox_flush_acked = flush_req;
++                    g.mbox_flush_ack.store(flush_req, .release);
++                }
++            }
++        }
++        return did_work;
++    }
++
++    /// The proxy: spins on ring relays, host control mailbox, and the GPU doorbell.
+     fn proxy(g: *Gather) void {
+         pinProxy();
+-        const c = g.ctrl();
+         var idle: u64 = 0;
+-        var relay_seq: [verbs.max_hcas]u32 = @splat(0);
++        var st: ProxyState = .{};
+         while (g.running.load(.monotonic)) {
+-            var did_work = false;
+-            const seq = @atomicLoad(u32, &c[layout.c_seq], .acquire);
+-            if (seq != g.last_seq) {
+-                did_work = true;
+-                var pending = seq -% g.last_seq;
+-                if (pending > slots) {
+-                    g.fail("the doorbell skipped {d} sequences (last {d}, now {d})", .{ pending, g.last_seq, seq });
+-                    g.failed.store(true, .release);
+-                    return;
+-                }
+-                var s = g.last_seq +% 1;
+-                while (pending > 0) : ({
+-                    s +%= 1;
+-                    pending -= 1;
+-                }) {
+-                    const nbytes = @atomicLoad(u32, &c[layout.c_nbytes + (s & (slots - 1))], .acquire);
+-                    g.post(s, nbytes) catch {
++            const did_work = g.proxyStep(&st) catch {
++                g.failed.store(true, .release);
++                return;
++            };
++            if (!did_work) {
++                idle += 1;
++                if (idle % 64 == 0) {
++                    g.drainAll() catch {
+                         g.failed.store(true, .release);
+                         return;
+                     };
+-                    g.last_seq = s;
++                    st.posted_since_drain = 0;
+                 }
++                if (idle >= idle_spins) {
++                    nap.pause();
++                } else {
++                    std.atomic.spinLoopHint();
++                }
++            } else {
++                idle = 0;
+             }
+-            if (g.ring) |rg| {
+-                for (0..g.plan.stripes) |st| {
+-                    const src: u8 = if (st % 2 == 0) rg.ccw else rg.cw;
+-                    const dst: u8 = if (st % 2 == 0) rg.cw else rg.ccw;
+-                    const src_p = peerIndex(g.rank, src);
+-                    while (true) {
+-                        const next_s = relay_seq[st] +% 1;
+-                        const slot = next_s & (slots - 1);
+-                        const fptr: [*]const u32 = @ptrCast(@alignCast(g.region.bytes.ptr + g.layout.flagAt(slot, src_p, st, g.plan.stripes)));
+-                        if (@atomicLoad(u32, &fptr[2], .acquire) != next_s) break;
+-                        const f_nbytes = @atomicLoad(u32, &fptr[1], .monotonic);
+-                        g.postRelay(next_s, f_nbytes, src, dst, st) catch {
+-                            g.failed.store(true, .release);
+-                            return;
+-                        };
+-                        relay_seq[st] = next_s;
+-                        did_work = true;
++        }
++        // Final drain before exit so queued mailbox envelopes (e.g. Kind.end) complete cleanly on the wire.
++        var flush_naps: u32 = 0;
++        while (flush_naps < 2500) : (flush_naps += 1) {
++            g.drainAll() catch {
++                g.failed.store(true, .release);
++                break;
++            };
++            var rem: u32 = 0;
++            for (0..g.n_hca) |h| rem += g.hcas[h].outstanding;
++            if (rem == 0) break;
++            nap.pause();
++        }
++    }
++
++    /// Rank 0 host-only control mailbox broadcast (<= 384 B, zero GPU sync). Uses credit-based flow control over 16 slots.
++    pub fn mboxSend(g: *Gather, payload: []const u8) !void {
++        if (g.rank != 0 or payload.len > layout.mbox_max_payload) return error.ProxyFailed;
++        if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++        const next_seq = g.mbox_next_tx + 1;
++        if (next_seq - g.mbox_min_acked > layout.mbox_slots) {
++            var spins: u64 = 0;
++            while (true) {
++                if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++                var min_ack: u64 = std.math.maxInt(u64);
++                for (1..g.world) |r| {
++                    const a = @atomicLoad(u64, g.mboxAckPtr(r), .acquire);
++                    if (a < min_ack) min_ack = a;
++                }
++                g.mbox_min_acked = min_ack;
++                if (next_seq - min_ack <= layout.mbox_slots) break;
++                spins += 1;
++                if (spins >= mbox_idle_spins) {
++                    nap.pause();
++                } else {
++                    std.atomic.spinLoopHint();
++                }
++            }
++        }
++        const slot: usize = @intCast(next_seq & (layout.mbox_slots - 1));
++        const dst = g.region.bytes[g.layout.mboxTxAt(slot)..][0..layout.mbox_slot_bytes];
++        std.mem.writeInt(u64, dst[0..8], next_seq, .little);
++        std.mem.writeInt(u32, dst[8..12], @intCast(payload.len), .little);
++        std.mem.writeInt(u32, dst[12..16], 0, .little);
++        if (payload.len > 0) @memcpy(dst[layout.mbox_payload_off..][0..payload.len], payload);
++        std.mem.writeInt(u64, dst[layout.mbox_tail_off..][0..8], next_seq, .little);
++        g.mbox_next_tx = next_seq;
++        g.mbox_tx_seq.store(next_seq, .release);
++    }
++
++    /// Request the proxy thread to drain all outstanding CQ completions and propagate any CQ error.
++    fn mboxDrainCqs(g: *Gather) !void {
++        if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++        const req = g.mbox_flush_req.fetchAdd(1, .acq_rel) + 1;
++        const t0 = monotonicNs();
++        var spins: u64 = 0;
++        var naps: u32 = 0;
++        while (g.mbox_flush_ack.load(.acquire) < req) {
++            if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++            spins += 1;
++            if (spins >= mbox_idle_spins) {
++                nap.pause();
++                naps += 1;
++                const elapsed = if (t0 != 0) monotonicNs() -| t0 else @as(u64, naps) * 20_000;
++                if (elapsed >= mbox_drain_timeout_ns) {
++                    g.fail("mboxFlush: CQ drain timed out waiting for proxy completions", .{});
++                    return error.ProxyFailed;
++                }
++            } else {
++                std.atomic.spinLoopHint();
++            }
++        }
++    }
++
++    /// Wait until all posted mailbox WRs have drained from CQs (propagating any CQ error) and, on teardown
++    /// (e.g. Kind.end), followers emit an immediate terminal ACK while rank 0 waits boundedly (<= 500 ms)
++    /// for all followers' terminal ACKs before returning.
++    pub fn mboxFlush(g: *Gather) !void {
++        var spins: u64 = 0;
++        if (g.rank == 0) {
++            while (g.mbox_tx_done.load(.acquire) < g.mbox_next_tx) {
++                if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++                spins += 1;
++                if (spins >= mbox_idle_spins) nap.pause() else std.atomic.spinLoopHint();
++            }
++            try g.mboxDrainCqs();
++            if (g.mbox_next_tx > 0) {
++                const t0 = monotonicNs();
++                var ack_spins: u64 = 0;
++                var ack_naps: u32 = 0;
++                while (true) {
++                    if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++                    var min_ack: u64 = std.math.maxInt(u64);
++                    for (1..g.world) |r| {
++                        const a = @atomicLoad(u64, g.mboxAckPtr(r), .acquire);
++                        if (a < min_ack) min_ack = a;
++                    }
++                    g.mbox_min_acked = min_ack;
++                    if (min_ack >= g.mbox_next_tx) break;
++                    ack_spins += 1;
++                    if (ack_spins >= 1000) {
++                        nap.pause();
++                        ack_naps += 1;
++                        const elapsed = if (t0 != 0) monotonicNs() -| t0 else @as(u64, ack_naps) * 20_000;
++                        if (elapsed >= mbox_flush_timeout_ns) {
++                            std.log.warn("RoCE mboxFlush: timed out after 500 ms waiting for follower terminal ACKs (sent {d}, min_acked {d})", .{ g.mbox_next_tx, min_ack });
++                            break;
++                        }
++                    } else {
++                        std.atomic.spinLoopHint();
+                     }
+                 }
++                try g.mboxDrainCqs();
+             }
+-            if (!did_work) {
+-                idle += 1;
+-                if (idle % 64 == 0) for (0..g.n_hca) |h| g.drain(h) catch {
+-                    g.failed.store(true, .release);
+-                    return;
+-                };
+-                if (idle >= idle_spins) nap.pause();
++        } else {
++            // Followers send an immediate terminal ACK regardless of the 4-message batch interval.
++            if (g.mbox_rx_seq > 0) {
++                g.mbox_ack_tx.store(g.mbox_rx_seq, .release);
++            }
++            if (g.ring) |rg| if (rg.ccw == 0) {
++                while (g.mbox_relay_done.load(.acquire) < g.mbox_rx_seq) {
++                    if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++                    spins += 1;
++                    if (spins >= mbox_idle_spins) nap.pause() else std.atomic.spinLoopHint();
++                }
++            };
++            spins = 0;
++            while (g.mbox_ack_done.load(.acquire) < g.mbox_rx_seq) {
++                if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++                spins += 1;
++                if (spins >= mbox_idle_spins) nap.pause() else std.atomic.spinLoopHint();
++            }
++            try g.mboxDrainCqs();
++            // On a 4-rank ring, the ACK relay rank (rg.cw == 0) waits boundedly to forward far rank's terminal ACK.
++            if (g.ring) |rg| if (rg.cw == 0 and g.mbox_rx_seq > 0) {
++                const t0 = monotonicNs();
++                var rel_spins: u64 = 0;
++                var rel_naps: u32 = 0;
++                while (g.mbox_ack_relay_done.load(.acquire) < g.mbox_rx_seq) {
++                    if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++                    rel_spins += 1;
++                    if (rel_spins >= 1000) {
++                        nap.pause();
++                        rel_naps += 1;
++                        const elapsed = if (t0 != 0) monotonicNs() -| t0 else @as(u64, rel_naps) * 20_000;
++                        if (elapsed >= mbox_flush_timeout_ns) break;
++                    } else {
++                        std.atomic.spinLoopHint();
++                    }
++                }
++                try g.mboxDrainCqs();
++            };
++        }
++    }
++
++    /// Follower host-only control mailbox receive (<= 384 B, zero GPU sync). Returns received payload length.
++    pub fn mboxRecv(g: *Gather, out: []u8) !usize {
++        if (g.rank == 0) return error.ProxyFailed;
++        const next_seq = g.mbox_rx_seq + 1;
++        const slot: usize = @intCast(next_seq & (layout.mbox_slots - 1));
++        const base = g.region.bytes.ptr + g.layout.mboxRxAt(slot);
++        const head_p: *const u64 = @ptrCast(@alignCast(base));
++        const tail_p: *const u64 = @ptrCast(@alignCast(base + layout.mbox_tail_off));
++        var spins: u64 = 0;
++        while (true) {
++            if (@atomicLoad(u64, tail_p, .acquire) == next_seq and @atomicLoad(u64, head_p, .acquire) == next_seq) break;
++            if (g.failed.load(.acquire) or !g.running.load(.acquire)) return error.ProxyFailed;
++            spins += 1;
++            if (spins >= mbox_idle_spins) {
++                nap.pause();
+             } else {
+-                idle = 0;
++                std.atomic.spinLoopHint();
+             }
+         }
++        const msg_len = std.mem.readInt(u32, base[8..12], .little);
++        if (msg_len > layout.mbox_max_payload or msg_len > out.len) return error.ProxyFailed;
++        if (msg_len > 0) @memcpy(out[0..msg_len], base[layout.mbox_payload_off..][0..msg_len]);
++        g.mbox_rx_seq = next_seq;
++        if (next_seq % layout.mbox_ack_every == 0) {
++            g.mbox_ack_tx.store(next_seq, .release);
++        }
++        return msg_len;
+     }
+ 
+     /// The cap every rank tests in ``fits``: the smallest of theirs, which each rank's slot holds.
+@@ -724,7 +1282,8 @@ test "RoCE gather: two ranks keep the two-rank region, byte for byte" {
+         try std.testing.expectEqual(slots * s, l.flags);
+         try std.testing.expectEqual(slots * s + slots * verbs.max_hcas * flag_stride, l.send);
+         try std.testing.expectEqual(l.send + slots * s, l.ctrl);
+-        try std.testing.expectEqual(l.ctrl + layout.ctrl_bytes, l.total);
++        try std.testing.expectEqual(l.ctrl + layout.ctrl_bytes, l.mbox_tx);
++        try std.testing.expectEqual(l.ctrl + layout.ctrl_bytes + layout.mbox_bytes, l.total);
+         for (0..slots) |slot| {
+             try std.testing.expectEqual(slot * s, l.recvAt(slot, 0));
+             for (0..2) |h| try std.testing.expectEqual(l.flags + (slot * 2 + h) * flag_stride, l.flagAt(slot, 0, h, 2));
+@@ -761,5 +1320,613 @@ test "RoCE gather: four ranks' slots and flags never overlap and sit in the send
+             try std.testing.expect(f >= l.flags and f + flag_stride <= l.send);
+         }
+     };
++    try std.testing.expect(l.mbox_tx >= l.ctrl + layout.ctrl_bytes);
++    try std.testing.expect(l.mbox_rx >= l.mbox_tx + layout.mbox_slots * layout.mbox_slot_bytes);
++    try std.testing.expect(l.mbox_ack >= l.mbox_rx + layout.mbox_slots * layout.mbox_slot_bytes);
++    try std.testing.expectEqual(l.mbox_ack + max_world * flag_stride, l.total);
+     try std.testing.expect(@sizeOf(Blob) % 8 == 0);
+ }
++
++// In-process 4-rank dual-rail switchless ring fake-verbs harness for testing proxy reorder,
++// single-stripe <=16 KiB + dual-stripe >16 KiB mixed sequences, lazy CQ drains, and host control mailbox.
++const FakeRing4 = struct {
++    const FakeCtx = extern struct {
++        pad0: [verbs.ops_poll_cq]u8 = @splat(0),
++        poll_cq: verbs.PollCq = &fakePollCq,
++        pad1: [verbs.ops_post_send - verbs.ops_poll_cq - @sizeOf(verbs.PollCq)]u8 = @splat(0),
++        post_send: verbs.PostSend = &fakePostSend,
++    };
++
++    const FakeCq = struct {
++        cq: verbs.Cq,
++        mu: std.atomic.Mutex = .unlocked,
++        q: [send_depth]verbs.Wc = undefined,
++        head: usize = 0,
++        tail: usize = 0,
++        polls: std.atomic.Value(u64) = .init(0),
++        inject_err: std.atomic.Value(u32) = .init(0),
++    };
++
++    const FakeQp = struct {
++        qp: verbs.Qp,
++        cq_wrap: *FakeCq,
++        posts: std.atomic.Value(u64) = .init(0),
++        wrs: std.atomic.Value(u64) = .init(0),
++        inline_wrs: std.atomic.Value(u64) = .init(0),
++        last_chain_wrs: std.atomic.Value(u32) = .init(0),
++        last_wr0_len: std.atomic.Value(u32) = .init(0),
++        last_wr0_flags: std.atomic.Value(u32) = .init(0),
++        last_wr1_len: std.atomic.Value(u32) = .init(0),
++        last_wr1_flags: std.atomic.Value(u32) = .init(0),
++        last_wr_order: *std.atomic.Value(u64),
++        is_relay_log: *[64]u8,
++        log_idx: *std.atomic.Value(usize),
++        rank: u8,
++    };
++
++    ctx: FakeCtx = .{},
++    cqs: [4][4]FakeCq = undefined,
++    qps: [4][4][3]FakeQp = undefined,
++    mrs: [4][4]verbs.Mr = undefined,
++    regions: [4][]align(4096) u8 = undefined,
++    gathers: [4]Gather = undefined,
++    order_seq: std.atomic.Value(u64) = .init(0),
++    event_log: [64]u8 = @splat(0),
++    event_len: std.atomic.Value(usize) = .init(0),
++
++    fn fakeWcStatusStr(_: u32) callconv(.c) ?[*:0]const u8 {
++        return "FAKE_WC_ERROR";
++    }
++
++    fn fakePostSend(qp_raw: *verbs.Qp, first: *verbs.SendWr, _: *?*verbs.SendWr) callconv(.c) c_int {
++        const qp: *FakeQp = @fieldParentPtr("qp", qp_raw);
++        _ = qp.posts.fetchAdd(1, .monotonic);
++        var cur: ?*verbs.SendWr = first;
++        var chain_idx: u32 = 0;
++        var wr0_len: u32 = 0;
++        var wr0_flags: u32 = 0;
++        var wr1_len: u32 = 0;
++        var wr1_flags: u32 = 0;
++        while (cur) |wr| {
++            const sge = wr.sg_list.?;
++            if (chain_idx == 0) {
++                wr0_len = sge.length;
++                wr0_flags = wr.send_flags;
++            } else if (chain_idx == 1) {
++                wr1_len = sge.length;
++                wr1_flags = wr.send_flags;
++            }
++            chain_idx += 1;
++            _ = qp.wrs.fetchAdd(1, .monotonic);
++            if (wr.send_flags & verbs.send_inline != 0) _ = qp.inline_wrs.fetchAdd(1, .monotonic);
++            if (sge.length > 0) {
++                const src: [*]const u8 = @ptrFromInt(sge.addr);
++                const dst: [*]u8 = @ptrFromInt(wr.remote_addr);
++                // Byte-ordered copy matching RDMA WRITE PCIe TLP ascending write order.
++                for (0..sge.length) |i| {
++                    @atomicStore(u8, &dst[i], src[i], .release);
++                }
++            }
++            if (wr.send_flags & verbs.send_signaled != 0) {
++                const cqw = qp.cq_wrap;
++                while (!cqw.mu.tryLock()) std.atomic.spinLoopHint();
++                defer cqw.mu.unlock();
++                const err_code = cqw.inject_err.swap(0, .acq_rel);
++                cqw.q[cqw.tail % send_depth] = .{
++                    .wr_id = wr.wr_id,
++                    .status = err_code,
++                    .opcode = 0,
++                    .vendor_err = if (err_code != 0) 0xde else 0,
++                    ._rest = @splat(0),
++                };
++                cqw.tail += 1;
++            }
++            cur = wr.next;
++        }
++        qp.last_wr0_len.store(wr0_len, .monotonic);
++        qp.last_wr0_flags.store(wr0_flags, .monotonic);
++        qp.last_wr1_len.store(wr1_len, .monotonic);
++        qp.last_wr1_flags.store(wr1_flags, .monotonic);
++        qp.last_chain_wrs.store(chain_idx, .release);
++        const idx = qp.log_idx.fetchAdd(1, .monotonic);
++        if (idx < qp.is_relay_log.len) {
++            // Tag: 'R' if payload came from recv region (relay), 'S' if from send region (local post)
++            qp.is_relay_log[idx] = @intCast(first.wr_id);
++        }
++        return 0;
++    }
++
++    fn fakePollCq(cq_raw: *verbs.Cq, max_n: c_int, out: [*]verbs.Wc) callconv(.c) c_int {
++        const cqw: *FakeCq = @fieldParentPtr("cq", cq_raw);
++        _ = cqw.polls.fetchAdd(1, .monotonic);
++        while (!cqw.mu.tryLock()) std.atomic.spinLoopHint();
++        defer cqw.mu.unlock();
++        var got: usize = 0;
++        const cap: usize = @intCast(max_n);
++        while (got < cap and cqw.head < cqw.tail) {
++            out[got] = cqw.q[cqw.head % send_depth];
++            cqw.head += 1;
++            got += 1;
++        }
++        return @intCast(got);
++    }
++
++    fn init(self: *FakeRing4, gpa: std.mem.Allocator, max_bytes: usize) !void {
++        self.* = .{};
++        const lay = Layout.of(max_bytes, 4);
++        const Rec = struct { n_hca: u32 = 4, gid: [verbs.max_hcas][16]u8 = @splat(@splat(0)) };
++        const gid = struct {
++            fn f(a: u8, b: u8, c: u8, d: u8) [16]u8 {
++                return .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d };
++            }
++        }.f;
++        // 4-HCA dual-rail switchless ring /24 topology (ranks 0..3)
++        const ring4 = [4]Rec{
++            .{ .gid = .{ gid(10, 10, 3, 11), gid(10, 10, 1, 12), gid(10, 10, 4, 11), gid(10, 10, 2, 12) } },
++            .{ .gid = .{ gid(10, 10, 3, 12), gid(10, 10, 5, 11), gid(10, 10, 4, 12), gid(10, 10, 6, 11) } },
++            .{ .gid = .{ gid(10, 10, 5, 12), gid(10, 10, 7, 11), gid(10, 10, 6, 12), gid(10, 10, 8, 11) } },
++            .{ .gid = .{ gid(10, 10, 1, 11), gid(10, 10, 7, 12), gid(10, 10, 2, 11), gid(10, 10, 8, 12) } },
++        };
++        for (0..4) |r| {
++            self.regions[r] = try gpa.alignedAlloc(u8, .fromByteUnits(4096), lay.total);
++            @memset(self.regions[r], 0);
++        }
++        const ctx_ptr: *verbs.Context = @ptrCast(&self.ctx);
++        for (0..4) |r| {
++            const topo = roce_pairs.topology(&ring4, r);
++            var g = &self.gathers[r];
++            g.* = .{
++                .gpa = gpa,
++                .d = undefined,
++                .lib = undefined,
++                .api = undefined,
++                .rank = @intCast(r),
++                .world = 4,
++                .n_hca = 4,
++                .layout = lay,
++                .region = .{ .d = undefined, .bytes = self.regions[r] },
++                .region_dev = 0,
++                .counters = undefined,
++                .module = undefined,
++                .f = undefined,
++                .f_ar_bf16 = undefined,
++                .f_ar_f32_bf16 = undefined,
++                .max_bytes = max_bytes,
++                .plan = topo.plan,
++                .ring = topo.ring,
++            };
++            g.api.ibv_wc_status_str = &fakeWcStatusStr;
++            g.running.store(true, .release);
++            for (0..4) |h| {
++                self.cqs[r][h] = .{ .cq = .{ .context = ctx_ptr } };
++                self.mrs[r][h] = .{ .context = ctx_ptr, .pd = undefined, .addr = self.regions[r].ptr, .length = lay.total, .handle = 1, .lkey = 1, .rkey = 1 };
++                g.hcas[h] = .{
++                    .ctx = ctx_ptr,
++                    .mr = &self.mrs[r][h],
++                    .cq = &self.cqs[r][h].cq,
++                    .max_inline = 512,
++                };
++                for (0..3) |p| {
++                    self.qps[r][h][p] = .{
++                        .qp = .{ .context = ctx_ptr, .qp_context = null, .pd = undefined, .send_cq = &self.cqs[r][h].cq, .recv_cq = &self.cqs[r][h].cq, .srq = null, .handle = 1, .qp_num = 1 },
++                        .cq_wrap = &self.cqs[r][h],
++                        .last_wr_order = &self.order_seq,
++                        .is_relay_log = &self.event_log,
++                        .log_idx = &self.event_len,
++                        .rank = @intCast(r),
++                    };
++                    g.hcas[h].qp[p] = &self.qps[r][h][p].qp;
++                }
++            }
++            for (0..4) |peer| if (peer != r) {
++                const p = peerIndex(r, peer);
++                g.peer_addr[p] = @intFromPtr(self.regions[peer].ptr);
++                for (0..4) |s| g.peer_rkey[p][s] = 1;
++            };
++        }
++    }
++
++    fn deinit(self: *FakeRing4, gpa: std.mem.Allocator) void {
++        for (0..4) |r| gpa.free(self.regions[r]);
++    }
++
++    fn totalPosts(self: *const FakeRing4, r: usize) u64 {
++        var sum: u64 = 0;
++        for (0..4) |h| for (0..3) |p| {
++            sum += self.qps[r][h][p].posts.load(.monotonic);
++        };
++        return sum;
++    }
++
++    fn totalPolls(self: *const FakeRing4, r: usize) u64 {
++        var sum: u64 = 0;
++        for (0..4) |h| sum += self.cqs[r][h].polls.load(.monotonic);
++        return sum;
++    }
++};
++
++test "RoCE ring proxy: single-stripe <=16KiB uses 3 doorbells/rank, mixes cleanly with dual-stripe >16KiB across slot wraps, and batches CQ drains" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 64 << 10);
++    defer ring.deinit(gpa);
++
++    var states: [4]ProxyState = @splat(.{});
++    // Mix single-stripe (<= 16 KiB) and dual-stripe (> 16 KiB) across 16 seqs (4 full wraps of slots=4)
++    const sizes = [_]u32{ 9216, 32, 18432, 9216, 16384, 16400, 9216, 36864, 9216, 9216, 64, 32768, 16384, 16400, 9216, 24576 };
++    for (sizes, 1..) |nbytes, seq_u| {
++        const seq: u32 = @intCast(seq_u);
++        const slot: usize = seq & (slots - 1);
++        const before_posts = [4]u64{ ring.totalPosts(0), ring.totalPosts(1), ring.totalPosts(2), ring.totalPosts(3) };
++        const before_polls = ring.totalPolls(0);
++
++        // Stage unique deterministic bytes per (rank, seq) into send[slot] and ring GPU doorbell.
++        for (0..4) |r| {
++            const g = &ring.gathers[r];
++            const send_buf = g.region.bytes[g.layout.send + slot * g.layout.slot_bytes ..][0..nbytes];
++            for (send_buf, 0..) |*b, idx| b.* = @truncate((r * 73 +% seq * 19 +% idx * 7) & 0xff);
++            const c = g.ctrl();
++            @atomicStore(u32, &c[layout.c_nbytes + slot], nbytes, .release);
++            @atomicStore(u32, &c[layout.c_seq], seq, .release);
++        }
++        // Drive all 4 proxies until idle (2 passes suffice: hop-1 post + hop-2 relay).
++        for (0..6) |_| {
++            var any = false;
++            for (0..4) |r| {
++                if (try ring.gathers[r].proxyStep(&states[r])) any = true;
++            }
++            if (!any) break;
++        }
++        // Verify exact doorbell counts: 3 per rank for <= 16 KiB (single-stripe), 6 per rank for > 16 KiB (dual-stripe).
++        const want_posts: u64 = if (nbytes <= layout.single_stripe_max) 3 else 6;
++        for (0..4) |r| {
++            try std.testing.expectEqual(want_posts, ring.totalPosts(r) - before_posts[r]);
++        }
++        // On seq=1 (9216 B, 3 posts < cq_drain_batch=8), lazy CQ drain must NOT have polled CQs yet!
++        if (seq == 1) {
++            try std.testing.expectEqual(@as(u64, 0), ring.totalPolls(0) - before_polls);
++        }
++        // Verify every rank received EVERY peer's exact bytes and matching active stripe flags!
++        const eff = layout.effectiveStripes(2, nbytes);
++        for (0..4) |dst| {
++            const gd = &ring.gathers[dst];
++            for (0..4) |src| if (src != dst) {
++                const p = peerIndex(dst, src);
++                for (0..eff) |st| {
++                    const fptr: [*]const u32 = @ptrCast(@alignCast(gd.region.bytes.ptr + gd.layout.flagAt(slot, p, st, 2)));
++                    try std.testing.expectEqual(seq, fptr[0]);
++                    try std.testing.expectEqual(nbytes, fptr[1]);
++                    try std.testing.expectEqual(seq, fptr[2]);
++                }
++                const got = gd.region.bytes[gd.layout.recvAt(slot, p)..][0..nbytes];
++                for (got, 0..) |b, idx| {
++                    const want: u8 = @truncate((src * 73 +% seq * 19 +% idx * 7) & 0xff);
++                    try std.testing.expectEqual(want, b);
++                }
++            };
++        }
++    }
++    // Verify lazy CQ drain actually drained completions and explicit CQ error reporting catches errors.
++    for (0..4) |r| try ring.gathers[r].drainAll();
++    try std.testing.expect(ring.totalPolls(0) > 0);
++    // Inject a CQ error on rank 0 HCA 0 and confirm drainAll surfaces ProxyFailed.
++    ring.cqs[0][0].inject_err.store(12, .release);
++    const seq_err: u32 = sizes.len + 1;
++    const c0 = ring.gathers[0].ctrl();
++    @atomicStore(u32, &c0[layout.c_nbytes + (seq_err & (slots - 1))], 64, .release);
++    @atomicStore(u32, &c0[layout.c_seq], seq_err, .release);
++    _ = try ring.gathers[0].proxyStep(&states[0]);
++    try std.testing.expectError(error.ProxyFailed, ring.gathers[0].drainAll());
++}
++
++test "RoCE ring proxy: polls incoming relay before local doorbell when both are ready" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 16 << 10);
++    defer ring.deinit(gpa);
++
++    // Pre-populate rank 1 with BOTH an incoming relay flag from rank 0 (ccw) AND a local GPU doorbell for rank 1.
++    const g1 = &ring.gathers[1];
++    const p0_at_1 = peerIndex(1, 0);
++    const fptr: [*]u32 = @ptrCast(@alignCast(g1.region.bytes.ptr + g1.layout.flagAt(1, p0_at_1, 0, 2)));
++    fptr[0] = 1;
++    fptr[1] = 64;
++    fptr[2] = 1;
++    const c1 = g1.ctrl();
++    c1[layout.c_nbytes + 1] = 64;
++    c1[layout.c_seq] = 1;
++
++    ring.event_len.store(0, .release);
++    var st1: ProxyState = .{};
++    try std.testing.expect(try g1.proxyStep(&st1));
++    // First RDMA write must be the relay to rank 2 (rg.cw), BEFORE local sends to rank 0 and rank 2.
++    try std.testing.expectEqual(@as(usize, 3), ring.event_len.load(.acquire));
++    try std.testing.expectEqual(@as(u8, 2), ring.event_log[0]); // relay to cw=2 first!
++    try std.testing.expectEqual(@as(u8, 0), ring.event_log[1]); // then local post to rank 0
++    try std.testing.expectEqual(@as(u8, 2), ring.event_log[2]); // then local post to rank 2
++}
++
++test "RoCE control mailbox: 4-rank switchless ring delivers 64 messages across 4 slot wraps with 1-hop relay and credit ACKs" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 16 << 10);
++    defer ring.deinit(gpa);
++
++    // Start real proxy threads on all 4 ranks (using fake-verbs in-memory RDMA).
++    var threads_arr: [4]std.Thread = undefined;
++    for (0..4) |r| {
++        threads_arr[r] = try std.Thread.spawn(.{}, Gather.proxy, .{&ring.gathers[r]});
++    }
++    defer {
++        for (0..4) |r| ring.gathers[r].running.store(false, .release);
++        for (0..4) |r| threads_arr[r].join();
++    }
++
++    const total_msgs: usize = 64; // 4 full wraps of mbox_slots=16 -> exercises credit flow control & ACK relay!
++    const Worker = struct {
++        fn followRank(g: *Gather) !void {
++            var buf: [layout.mbox_max_payload]u8 = undefined;
++            for (0..total_msgs) |m| {
++                const want_len: usize = 64 + ((m * 13) % 81) * 4;
++                const got_len = try g.mboxRecv(&buf);
++                try std.testing.expectEqual(want_len, got_len);
++                for (buf[0..got_len], 0..) |b, i| {
++                    const want: u8 = @truncate((m * 41 +% i * 17 +% 3) & 0xff);
++                    try std.testing.expectEqual(want, b);
++                }
++            }
++            try g.mboxFlush();
++        }
++    };
++
++    var follower_threads: [3]std.Thread = undefined;
++    for (1..4) |r| {
++        follower_threads[r - 1] = try std.Thread.spawn(.{}, Worker.followRank, .{&ring.gathers[r]});
++    }
++
++    var tx_buf: [layout.mbox_max_payload]u8 = undefined;
++    for (0..total_msgs) |m| {
++        const len: usize = 64 + ((m * 13) % 81) * 4;
++        for (tx_buf[0..len], 0..) |*b, i| b.* = @truncate((m * 41 +% i * 17 +% 3) & 0xff);
++        try ring.gathers[0].mboxSend(tx_buf[0..len]);
++    }
++    try ring.gathers[0].mboxFlush();
++    for (0..3) |i| follower_threads[i].join();
++
++    // Confirm inline writes were used for mailbox messages and ACKs (max_inline = 512 >= 400).
++    var total_inline: u64 = 0;
++    for (0..4) |r| for (0..4) |h| for (0..3) |p| {
++        total_inline += ring.qps[r][h][p].inline_wrs.load(.monotonic);
++    };
++    try std.testing.expect(total_inline >= total_msgs * 6);
++}
++
++test "RoCE control mailbox: 2-WR chained commit writes 400B body before 8B inline tail (both inline and DMA body)" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 16 << 10);
++    defer ring.deinit(gpa);
++
++    var states: [4]ProxyState = @splat(.{});
++    // Case 1: max_inline = 512 >= 400 -> WR1 is 400B inline unsignaled, WR2 is 8B inline signaled (1 doorbell).
++    var msg1: [64]u8 = undefined;
++    for (&msg1, 0..) |*b, i| b.* = @truncate(i * 11 +% 5);
++    try ring.gathers[0].mboxSend(&msg1);
++    const posts_before = ring.totalPosts(0);
++    try std.testing.expect(try ring.gathers[0].proxyStep(&states[0]));
++    // Rank 0 posts to 2 direct neighbors (1 doorbell each = 2 posts total).
++    try std.testing.expectEqual(@as(u64, 2), ring.totalPosts(0) - posts_before);
++    for ([_]usize{ 1, 3 }) |peer| {
++        const p = peerIndex(0, peer);
++        const h = ring.gathers[0].plan.pairs[peer].mine[0];
++        const qp = &ring.qps[0][h][p];
++        try std.testing.expectEqual(@as(u32, 2), qp.last_chain_wrs.load(.acquire));
++        try std.testing.expectEqual(@as(u32, layout.mbox_tail_off), qp.last_wr0_len.load(.monotonic));
++        try std.testing.expectEqual(verbs.send_inline, qp.last_wr0_flags.load(.monotonic));
++        try std.testing.expectEqual(@as(u32, 8), qp.last_wr1_len.load(.monotonic));
++        try std.testing.expectEqual(verbs.send_signaled | verbs.send_inline, qp.last_wr1_flags.load(.monotonic));
++    }
++    // Rank 1 relays to Rank 2 (far) with a 2-WR chain when max_inline = 64 < 400 (WR1 DMA via MR lkey, WR2 inline).
++    for (0..4) |h| ring.gathers[1].hcas[h].max_inline = 64;
++    try std.testing.expect(try ring.gathers[1].proxyStep(&states[1]));
++    {
++        const p2 = peerIndex(1, 2);
++        const h = ring.gathers[1].plan.pairs[2].mine[0];
++        const qp = &ring.qps[1][h][p2];
++        try std.testing.expectEqual(@as(u32, 2), qp.last_chain_wrs.load(.acquire));
++        try std.testing.expectEqual(@as(u32, layout.mbox_tail_off), qp.last_wr0_len.load(.monotonic));
++        try std.testing.expectEqual(@as(u32, 0), qp.last_wr0_flags.load(.monotonic)); // DMA from MR, unsignaled
++        try std.testing.expectEqual(@as(u32, 8), qp.last_wr1_len.load(.monotonic));
++        try std.testing.expectEqual(verbs.send_signaled | verbs.send_inline, qp.last_wr1_flags.load(.monotonic));
++    }
++    // All 3 followers receive exact payload.
++    for (1..4) |r| {
++        var out: [layout.mbox_max_payload]u8 = undefined;
++        const n = try ring.gathers[r].mboxRecv(&out);
++        try std.testing.expectEqual(@as(usize, 64), n);
++        try std.testing.expectEqualSlices(u8, &msg1, out[0..n]);
++    }
++}
++
++test "RoCE ring proxy: handles seq wrap across 0x80000000 (stripe-1 skip) and 0xFFFFFFFF -> 1 (zero skip)" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 64 << 10);
++    defer ring.deinit(gpa);
++
++    // Part A: Stripe-1 dual-stripe relay after > 2^31 single-stripe decodes must NOT skip when f2 -% relay_done is negative as i32.
++    var states: [4]ProxyState = @splat(.{});
++    const seq_a: u32 = 0x8000_000E; // slot = 2; 0x8000000E -% 10 = 0x80000004 (negative i32!)
++    for (0..4) |r| {
++        ring.gathers[r].last_seq = seq_a - 1;
++        states[r].relay_seq0 = seq_a - 1;
++        states[r].relay_done[1][seq_a & (slots - 1)] = 10; // old stripe-1 seq in same slot > 2^31 earlier
++        const send_buf = ring.gathers[r].region.bytes[ring.gathers[r].layout.send + (seq_a & (slots - 1)) * ring.gathers[r].layout.slot_bytes ..][0..18432];
++        for (send_buf, 0..) |*b, idx| b.* = @truncate((r * 53 +% idx * 3 +% 1) & 0xff);
++        const c = ring.gathers[r].ctrl();
++        @atomicStore(u32, &c[layout.c_nbytes + (seq_a & (slots - 1))], 18432, .release);
++        @atomicStore(u32, &c[layout.c_seq], seq_a, .release);
++    }
++    for (0..6) |_| {
++        var any = false;
++        for (0..4) |r| if (try ring.gathers[r].proxyStep(&states[r])) {
++            any = true;
++        };
++        if (!any) break;
++    }
++    for (0..4) |dst| {
++        const gd = &ring.gathers[dst];
++        for (0..4) |src| if (src != dst) {
++            const p = peerIndex(dst, src);
++            for (0..2) |st| {
++                const fptr: [*]const u32 = @ptrCast(@alignCast(gd.region.bytes.ptr + gd.layout.flagAt(seq_a & (slots - 1), p, st, 2)));
++                try std.testing.expectEqual(seq_a, fptr[0]);
++                try std.testing.expectEqual(@as(u32, 18432), fptr[1]);
++                try std.testing.expectEqual(seq_a, fptr[2]);
++            }
++            const got = gd.region.bytes[gd.layout.recvAt(seq_a & (slots - 1), p)..][0..18432];
++            for (got, 0..) |b, idx| {
++                try std.testing.expectEqual(@as(u8, @truncate((src * 53 +% idx * 3 +% 1) & 0xff)), b);
++            }
++        };
++    }
++
++    // Part B: Wrap across 0xFFFFFFFE -> 0xFFFFFFFF -> 1 -> 2 (skipping 0) mixing single-stripe and dual-stripe.
++    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), nextSeq(0xFFFF_FFFE));
++    try std.testing.expectEqual(@as(u32, 1), nextSeq(0xFFFF_FFFF));
++    try std.testing.expectEqual(@as(u32, 2), nextSeq(1));
++    states = @splat(.{});
++    for (0..4) |r| {
++        ring.gathers[r].last_seq = 0xFFFF_FFFD;
++        states[r].relay_seq0 = 0xFFFF_FFFD;
++        try ring.gathers[r].drainAll();
++    }
++    const wrap_seqs = [_]u32{ 0xFFFF_FFFE, 0xFFFF_FFFF, 1, 2 };
++    const wrap_sizes = [_]u32{ 9216, 18432, 9216, 18432 };
++    for (wrap_seqs, wrap_sizes) |seq, nbytes| {
++        const slot: usize = seq & (slots - 1);
++        for (0..4) |r| {
++            const g = &ring.gathers[r];
++            const send_buf = g.region.bytes[g.layout.send + slot * g.layout.slot_bytes ..][0..nbytes];
++            for (send_buf, 0..) |*b, idx| b.* = @truncate((r * 37 +% seq *% 13 +% idx * 5) & 0xff);
++            const c = g.ctrl();
++            @atomicStore(u32, &c[layout.c_nbytes + slot], nbytes, .release);
++            @atomicStore(u32, &c[layout.c_seq], seq, .release);
++        }
++        for (0..6) |_| {
++            var any = false;
++            for (0..4) |r| if (try ring.gathers[r].proxyStep(&states[r])) {
++                any = true;
++            };
++            if (!any) break;
++        }
++        const eff = layout.effectiveStripes(2, nbytes);
++        for (0..4) |dst| {
++            const gd = &ring.gathers[dst];
++            for (0..4) |src| if (src != dst) {
++                const p = peerIndex(dst, src);
++                for (0..eff) |st| {
++                    const fptr: [*]const u32 = @ptrCast(@alignCast(gd.region.bytes.ptr + gd.layout.flagAt(slot, p, st, 2)));
++                    try std.testing.expectEqual(seq, fptr[0]);
++                    try std.testing.expectEqual(nbytes, fptr[1]);
++                    try std.testing.expectEqual(seq, fptr[2]);
++                }
++                const got = gd.region.bytes[gd.layout.recvAt(slot, p)..][0..nbytes];
++                for (got, 0..) |b, idx| {
++                    try std.testing.expectEqual(@as(u8, @truncate((src * 37 +% seq *% 13 +% idx * 5) & 0xff)), b);
++                }
++            };
++        }
++    }
++}
++
++test "RoCE control mailbox: Kind.end terminal ACK flush drains CQs on non-multiple-of-4 seq and propagates CQ errors" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 16 << 10);
++    defer ring.deinit(gpa);
++
++    var threads_arr: [4]std.Thread = undefined;
++    for (0..4) |r| {
++        threads_arr[r] = try std.Thread.spawn(.{}, Gather.proxy, .{&ring.gathers[r]});
++    }
++    defer {
++        for (0..4) |r| ring.gathers[r].running.store(false, .release);
++        for (0..4) |r| threads_arr[r].join();
++    }
++
++    // Send 5 messages (5 % 4 != 0): message 5 acts as Kind.end; followers must ACK seq 5 immediately in mboxFlush.
++    const total_msgs: usize = 5;
++    const Worker = struct {
++        fn followRank(g: *Gather) !void {
++            var buf: [layout.mbox_max_payload]u8 = undefined;
++            for (0..total_msgs) |m| {
++                const n = try g.mboxRecv(&buf);
++                try std.testing.expectEqual(@as(usize, 64), n);
++                try std.testing.expectEqual(@as(u8, @intCast(m + 1)), buf[0]);
++            }
++            try g.mboxFlush();
++        }
++    };
++    var follower_threads: [3]std.Thread = undefined;
++    for (1..4) |r| {
++        follower_threads[r - 1] = try std.Thread.spawn(.{}, Worker.followRank, .{&ring.gathers[r]});
++    }
++    var msg: [64]u8 = @splat(0);
++    for (0..total_msgs) |m| {
++        msg[0] = @intCast(m + 1);
++        try ring.gathers[0].mboxSend(&msg);
++    }
++    try ring.gathers[0].mboxFlush();
++    for (0..3) |i| follower_threads[i].join();
++
++    // Rank 0 must have received terminal ACK == 5 from EVERY follower (including far rank 2 via rank 3 ACK relay).
++    for (1..4) |r| {
++        try std.testing.expectEqual(@as(u64, total_msgs), @atomicLoad(u64, ring.gathers[0].mboxAckPtr(r), .acquire));
++    }
++    // Every HCA on every rank must have drained to 0 outstanding WRs.
++    for (0..4) |r| for (0..4) |h| {
++        try std.testing.expectEqual(@as(u32, 0), ring.gathers[r].hcas[h].outstanding);
++    };
++
++    // Inject a CQ error on rank 0 HCA 0, send one more message, and confirm mboxFlush propagates ProxyFailed!
++    ring.cqs[0][0].inject_err.store(12, .release);
++    msg[0] = 99;
++    try ring.gathers[0].mboxSend(&msg);
++    try std.testing.expectError(error.ProxyFailed, ring.gathers[0].mboxFlush());
++}
++
++test "RoCE openHca: rejects QPs with negotiated max_inline_data < 16 cleanly" {
++    const FakeVerbs = struct {
++        var fake_inline: u32 = 8;
++        var dummy_qp: verbs.Qp = undefined;
++        fn createQp(_: *verbs.Pd, attr: *verbs.QpInitAttr) callconv(.c) ?*verbs.Qp {
++            attr.cap.max_inline_data = fake_inline;
++            return &dummy_qp;
++        }
++        fn modifyQp(_: *verbs.Qp, _: *verbs.QpAttr, _: c_int) callconv(.c) c_int {
++            return 0;
++        }
++    };
++    var g: Gather = undefined;
++    g.world = 4;
++    g.err = @splat(0);
++    g.api.ibv_create_qp = &FakeVerbs.createQp;
++    g.api.ibv_modify_qp = &FakeVerbs.modifyQp;
++    var dummy_pd_mem: u64 = 0;
++    const dummy_pd: *verbs.Pd = @ptrCast(&dummy_pd_mem);
++    var dummy_cq: verbs.Cq = undefined;
++
++    for ([_]u32{ 0, 8, 12, 15 }) |bad_inline| {
++        FakeVerbs.fake_inline = bad_inline;
++        var hca: Hca = .{ .pd = dummy_pd, .cq = &dummy_cq };
++        try std.testing.expectError(error.HcaFailed, g.createPeerQps(&hca, "rocep1s0f0"));
++        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&g.err, 0), "max_inline_data") != null);
++    }
++    for ([_]u32{ 16, 64, 512 }) |good_inline| {
++        FakeVerbs.fake_inline = good_inline;
++        var hca: Hca = .{ .pd = dummy_pd, .cq = &dummy_cq };
++        try g.createPeerQps(&hca, "rocep1s0f0");
++        try std.testing.expectEqual(good_inline, hca.max_inline);
++    }
++}
+diff --git a/zig/src/cuda/roce_layout.zig b/zig/src/cuda/roce_layout.zig
+index 06450db74..24d5d847a 100644
+--- a/zig/src/cuda/roce_layout.zig
++++ b/zig/src/cuda/roce_layout.zig
+@@ -7,6 +7,28 @@ pub const slots = 4;
+ pub const flag_stride = 128;
+ pub const ctrl_bytes = 256; // 64 u32 words: fits c_probe for max_world * max_hcas
+ 
++/// Payloads at or below 16 KiB use a single full-width stripe (stripe 0) to halve MMIO doorbells and relay tails.
++/// Must match SINGLE_STRIPE_MAX_PACKS * 16 in zig/kernels/cuda/roce_gather.cu.
++pub const single_stripe_max: usize = 16 * 1024;
++
++/// Host-only RoCE control mailbox (for follow.zig <= 384 B control envelopes, zero GPU sync):
++/// Each 512 B slot stores: [0..8) seq_head: u64, [8..12) msg_len: u32, [12..16) pad: u32,
++/// [16..400) payload: [384]u8, [400..408) seq_tail: u64 (wire_bytes = 408 <= 512 inline limit).
++pub const mbox_slots = 16;
++pub const mbox_slot_bytes = 512;
++pub const mbox_max_payload = 384;
++pub const mbox_payload_off = 16;
++pub const mbox_tail_off = mbox_payload_off + mbox_max_payload; // 400
++pub const mbox_wire_bytes = mbox_tail_off + 8; // 408
++pub const mbox_ack_every: u64 = 4;
++pub const mbox_bytes = 2 * mbox_slots * mbox_slot_bytes + max_world * flag_stride;
++
++/// Effective stripe count for a collective of `nbytes`: single stripe for <= 16 KiB, full `stripes` above.
++pub fn effectiveStripes(stripes: u32, nbytes: usize) u32 {
++    if (stripes > 1 and nbytes <= single_stripe_max) return 1;
++    return stripes;
++}
++
+ /// A rank's peers in rank order, without itself: rank `peer` is this rank's peer number `peerIndex`.
+ pub fn peerIndex(rank: usize, peer: usize) usize {
+     return if (peer < rank) peer else peer - 1;
+@@ -31,6 +53,9 @@ pub const Layout = struct {
+     flags: usize, // flags[slot][peer][stripe]: the sequence a peer's NIC writes after that stripe
+     send: usize, // send[slot][slot_bytes]: this rank's shard, staged for its NICs
+     ctrl: usize, // the doorbell, sizes, error words and the connect probe's tokens
++    mbox_tx: usize, // host-only control mailbox TX ring: [mbox_slots][mbox_slot_bytes]
++    mbox_rx: usize, // host-only control mailbox RX ring: [mbox_slots][mbox_slot_bytes]
++    mbox_ack: usize, // host-only control mailbox per-rank ACK cachelines: [max_world][flag_stride]
+     total: usize,
+ 
+     pub fn of(max_bytes: usize, world: usize) Layout {
+@@ -39,7 +64,21 @@ pub const Layout = struct {
+         const flags = slots * peers * s;
+         const send = flags + slots * peers * verbs.max_hcas * flag_stride;
+         const ctrl = send + slots * s;
+-        return .{ .slot_bytes = s, .peers = peers, .recv = 0, .flags = flags, .send = send, .ctrl = ctrl, .total = ctrl + ctrl_bytes };
++        const mbox_tx = ctrl + ctrl_bytes;
++        const mbox_rx = mbox_tx + mbox_slots * mbox_slot_bytes;
++        const mbox_ack = mbox_rx + mbox_slots * mbox_slot_bytes;
++        return .{
++            .slot_bytes = s,
++            .peers = peers,
++            .recv = 0,
++            .flags = flags,
++            .send = send,
++            .ctrl = ctrl,
++            .mbox_tx = mbox_tx,
++            .mbox_rx = mbox_rx,
++            .mbox_ack = mbox_ack,
++            .total = mbox_ack + max_world * flag_stride,
++        };
+     }
+ 
+     /// Where peer number `p`'s shard of slot `slot` lands.
+@@ -51,6 +90,18 @@ pub const Layout = struct {
+     pub fn flagAt(l: Layout, slot: usize, p: usize, s: usize, stripes: usize) usize {
+         return l.flags + ((slot * l.peers + p) * stripes + s) * flag_stride;
+     }
++
++    pub fn mboxTxAt(l: Layout, slot: usize) usize {
++        return l.mbox_tx + slot * mbox_slot_bytes;
++    }
++
++    pub fn mboxRxAt(l: Layout, slot: usize) usize {
++        return l.mbox_rx + slot * mbox_slot_bytes;
++    }
++
++    pub fn mboxAckAt(l: Layout, rank: usize) usize {
++        return l.mbox_ack + rank * flag_stride;
++    }
+ };
+ // ctrl words (64 of them in ctrl_bytes bytes)
+ pub const c_seq = 0;
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3daad7ff4..e069807f0 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -42,6 +42,7 @@ pub const Link = struct {
+     buf: cuda.DeviceBuffer, // header, then ids
+     ids: []u32, // host copy of the last step's ids
+     gpa: std.mem.Allocator,
++    fast: ?*cuda.roce.Gather = null, // non-null when RoCE is active: carries <= 384B control envelopes with zero GPU sync
+     asleep: bool = false, // rank 0: the other ranks sleep on their lines (cuda.tp_watch) until its next step
+     trace: bool = false, // TF_INKLING2_LINK_TRACE: every step sent or received, logged
+     envelope: bool = true, // TF_INKLING2_LINK_ENVELOPE: one 384B broadcast for header + <= put_ids ids
+@@ -65,12 +66,28 @@ pub const Link = struct {
+         try l.lib.check(l.lib.api.ncclBroadcast(l.buf.ptr, l.buf.ptr, bytes, .u8, 0, l.comm, l.stream.handle), "ncclBroadcast");
+     }
+ 
+-    /// Rank 0: the step and its ids to every rank (one 384B envelope when <= put_ids, else overflow broadcast).
++    /// Rank 0: the step and its ids to every rank (host-only RoCE control mailbox when active, else NCCL broadcast).
+     pub fn send(l: *Link, k: *const ops.Kernels, h: Header, ids: []const u32) !void {
+         if (ids.len > l.ids.len) return error.TooManyIds;
+         var hh = h;
+         hh.n = @intCast(ids.len);
+         l.note("send", hh, ids);
++        if (l.envelope) if (l.fast) |fast| {
++            var env: [envelope_bytes]u8 align(8) = undefined;
++            @memcpy(env[0..64], std.mem.asBytes(&hh));
++            const msg_len: usize = if (ids.len <= put_ids) blk: {
++                if (ids.len > 0) @memcpy(env[64 .. 64 + ids.len * 4], std.mem.sliceAsBytes(ids));
++                break :blk 64 + ids.len * 4;
++            } else 64;
++            try fast.mboxSend(env[0..msg_len]);
++            if (ids.len > put_ids) {
++                try l.buf.uploadAsync(0, std.mem.asBytes(&hh), l.stream.handle);
++                try l.buf.uploadAsync(64, std.mem.sliceAsBytes(ids), l.stream.handle);
++                try l.post(64 + ids.len * 4);
++                try l.stream.synchronize();
++            }
++            return;
++        };
+         if (ids.len <= put_ids) {
+             var w: ops.Words = undefined;
+             @memcpy(w.w[0..16], std.mem.bytesAsSlice(u32, std.mem.asBytes(&hh)));
+@@ -95,6 +112,23 @@ pub const Link = struct {
+ 
+     /// Other ranks: the next step and its ids (valid until the next receive).
+     pub fn receive(l: *Link) !struct { h: Header, ids: []const u32 } {
++        if (l.envelope) if (l.fast) |fast| {
++            var env: [envelope_bytes]u8 align(8) = undefined;
++            const got = try fast.mboxRecv(&env);
++            if (got < @sizeOf(Header)) return error.BadStep;
++            const h: Header = std.mem.bytesToValue(Header, env[0..64]);
++            if (h.n > l.ids.len) return error.TooManyIds;
++            if (h.n <= put_ids) {
++                if (got < 64 + h.n * 4) return error.BadStep;
++                if (h.n > 0) @memcpy(std.mem.sliceAsBytes(l.ids[0..h.n]), env[64 .. 64 + h.n * 4]);
++            } else {
++                try l.post(64 + h.n * 4);
++                try l.stream.synchronize();
++                try l.buf.download(64, std.mem.sliceAsBytes(l.ids[0..h.n]));
++            }
++            l.note("recv", h, l.ids[0..h.n]);
++            return .{ .h = h, .ids = l.ids[0..h.n] };
++        };
+         if (l.envelope) {
+             try l.post(envelope_bytes);
+             try l.stream.synchronize();
+@@ -289,6 +323,7 @@ pub const Leader = struct {
+ 
+     pub fn end(x: *Leader) !void {
+         try x.send(.{ .kind = @backingInt(Kind.end) }, &.{});
++        if (x.link) |l| if (l.envelope) if (l.fast) |fast| try fast.mboxFlush();
+     }
+ 
+     /// A split drafter's step (dspark.Op `op`) on the other ranks, before rank 0 runs its own part.
+@@ -394,7 +429,11 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+             },
+             .draft => try draftStep(e, ctx, h, step.ids),
+             .idle => cuda.tp_watch.sleep(e.io),
+-            .end => return cuda.tp_watch.ended(),
++            .end => {
++                if (link.envelope) if (link.fast) |fast| try fast.mboxFlush();
++                e.stream.synchronize() catch {};
++                return cuda.tp_watch.ended();
++            },
+         }
+     }
+ }
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index b253c0e75..4c81c5d5a 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -154,6 +154,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     own.group = .{ .lib = own.lib.?, .comm = own.comm, .rank = p.rank, .world = p.world };
+     try own.group.?.openRoce(gpa, io, ctx.d, own.e.stream, own.e.roceBytes());
+     errdefer if (own.group.?.fast) |f| f.deinit();
++    own.link.?.fast = own.group.?.fast;
+     own.e.exchange = .{ .nccl = .{ .lib = &own.lib.?, .comm = own.comm, .group = &own.group.?, .ordered = try @import("forward.zig").orderedFromEnv() } };
+     const hashing = content.?;
+     content = null;
