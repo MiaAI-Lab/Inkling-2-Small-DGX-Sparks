@@ -109,6 +109,12 @@ Measured via [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on `Inkling-2-
 - Any one stream can use up to **524,288 tokens** (512K), half the pool.
 - Four streams share the 1M pool. When all four are busy, each holds about 256K tokens on average; a long stream can use more while the others use less.
 - Pages are taken as a stream grows and freed when it ends, so short requests take up only the pages they fill.
+- A stream starts only when the pool holds its prompt and `max_tokens` beside what the running streams may still
+  take (patch `0089`). One that does not fit waits at the head of the queue until a stream ends
+  (`requests_requeued_total` in `/metrics`). Without this check, two long conversations could fill the pool in
+  mid-step, and with TP=2 that stopped both ranks: `rank 0: rank 1 stopped (ContextFull); this rank stops too`.
+  `tools/pool_room_check.py` shows it on a server started with a small pool
+  (`TF_INKLING2_GLOBAL_POOL_TOKENS=16384 CONTEXT=16384 PARALLEL=2`).
 
 Only the 8 full-attention layers keep KV for the whole context in the pool. The 40 sliding-window layers keep only the last 1,024 tokens of each stream. With `DRAFTS=1`, the DSpark drafter has its own FP8 KV pool of the same size (1,048,576 tokens, 1.03 GiB).
 
