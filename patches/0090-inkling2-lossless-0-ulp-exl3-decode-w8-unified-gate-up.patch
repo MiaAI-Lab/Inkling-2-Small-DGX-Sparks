@@ -1,0 +1,364 @@
+From 3e903d5554bfabbc7679b3f2b51fc7ac41e65d0b Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 18:40:44 +0500
+Subject: [PATCH 089/101] inkling2: lossless 0-ULP EXL3 decode (w8 unified
+ gate/up, swapped ring down, direct BF16 combine)
+
+---
+ zig/kernels/cuda/exl3_experts.cu      |  55 +++++++++
+ zig/kernels/cuda/exl3_grouped_dec.cuh | 155 ++++++++++++++++++++++++++
+ zig/src/cuda/exl3_experts.zig         |   6 +-
+ zig/src/families/inkling2/experts.zig |  38 +++++--
+ zig/src/platform/environment.zig      |   3 +
+ 5 files changed, 247 insertions(+), 10 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4d045033f..06ad749b4 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -885,4 +885,59 @@ extern "C" __global__ void tf_exl3_down_combine_nd(const DownArgs a) {
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
+ }
++
++// Lossless direct-BF16 down combine for one-round BF16 RoCE all-reduce (0-ULP vs down_combine_nd + roce_allreduce_f32_to_bf16).
++// Only invoked when a.wts != nullptr and the caller consumes BF16 directly into roce_allreduce_bf16.
++extern "C" __global__ void tf_exl3_down_combine_nd_bf16(const DownArgs a) {
++    __shared__ float4 part[32][32];
++    const int r = blockIdx.x, blk = blockIdx.y;
++    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int n = blk * 128 + 4 * lane;
++    const int p = r * a.slots + k;
++    const int e = a.pick[p];
++    float o[4];
++    if (e >= 0 && e < a.experts) {
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            float s = 0.f;
++            for (int q = 0; q < a.sk; ++q) s += a.z[((size_t)q * a.p + p) * a.d + n + j];
++            v[j] = s;
++        }
++        fwht128(v, lane);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
++    }
++    part[k][lane] = make_float4(o[0], o[1], o[2], o[3]);
++    __syncthreads();
++    if (k != 0) return;
++    float acc[4] = {0.f, 0.f, 0.f, 0.f};
++    for (int q = 0; q < a.slots; ++q) {
++        const float w = a.wts[r * a.slots + q];
++        const float4 u = part[q][lane];
++        acc[0] = fmaf(w, u.x, acc[0]);
++        acc[1] = fmaf(w, u.y, acc[1]);
++        acc[2] = fmaf(w, u.z, acc[2]);
++        acc[3] = fmaf(w, u.w, acc[3]);
++    }
++    const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[0], acc[1]);
++    const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[2], acc[3]);
++    uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
++    *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(a.out) + (size_t)r * a.d + n) = packed;
++}
++
++// Unified 8-warp ring-only mcg decode gate/up (k2 in {4, 6, 8}, SHARED_IN, sk=1, 0-ULP vs stock W=4 g_sk=2).
++extern "C" __global__ void tf_exl3_grouped_dec_w8_1_si(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body_ring<1, 4, 8, 3, 2, true, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
++}
++
++// Swapped 4-warp ring-only mcg decode down (k2 in {4, 6, 8}, grid x=col_block y=item, 0-ULP vs grouped_1 & dec_1).
++extern "C" __global__ void tf_exl3_grouped_dec_dn_1t(tf_exl3::GroupedArgs a) {
++    tf_pdl::enter();
++    tf_exl3::dec_body_ring<1, 4, 4, 3, 1, false, false>(a, blockIdx.y, blockIdx.x, blockIdx.z);
++}
+ }  // namespace tf_exl3
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index d1d7e089e..a3a7c4712 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -167,4 +167,159 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+     }
+ }
+ 
++// Ring-only cp.async decode for uniform 2/3/4-bit (k2 in {4, 6, 8}) layers: avoids compiling warp_tiles (AHEAD)
++// fallback paths into the same entry point, dropping register pressure (72-74 regs, 0 spills on sm_121).
++// W=8 with W8_SPLIT2_TREE=true computes (((w0+w1)+w2)+w3) + (((w4+w5)+w6)+w7) in one CTA with sk=1, matching
++// stock W=4 g_sk=2 bit-for-bit (0-ULP) across all row counts (eliminating the r=1 vs r>=2 g_sk parity split).
++template <int CB, int K2, int NT, int STAGES>
++__device__ __forceinline__ void warp_tiles_ring_fast(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                                     const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                                     const int (&r1)[1], int lane, float (&acc)[1][NT][2][4],
++                                                     uint32_t* ring) {
++    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SW = NT * TW, PIECES = SW / 4;
++    const bool ok0 = r0[0] >= 0, ok1 = r1[0] >= 0;
++    const size_t kstride = (size_t)ntiles * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    int word, offset;
++    lane_start<K2>(lane, word, offset);
++    auto issue = [&](int i) {
++        if (i < nkt) {
++            const uint32_t* src = tb + (size_t)i * kstride;
++            uint32_t* dst = ring + (i % STAGES) * SW;
++#pragma unroll
++            for (int q = lane; q < PIECES; q += 32) tf_common::cp16(dst + 4 * q, src + 4 * q);
++        }
++        tf_common::cp_commit();
++    };
++#pragma unroll
++    for (int st = 0; st < STAGES - 1; ++st) issue(st);
++    for (int i = 0; i < nkt; ++i) {
++        tf_common::cp_wait<STAGES - 2>();
++        __syncwarp();
++        issue(i + STAGES - 1);
++        const uint32_t* st = ring + (i % STAGES) * SW;
++        const int k = (kt0 + i) * 16;
++        uint32_t a[1][4];
++        a[0][0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
++        a[0][1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
++        a[0][2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
++        a[0][3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            uint32_t w[LW];
++#pragma unroll
++            for (int l = 0; l < LW; ++l) w[l] = st[j * TW + (word + l) % TW];
++            uint32_t b0[2], b1[2];
++            decode_lane<K2, CB>(w, lane, b0, b1);
++            mma16816(acc[0][j][0], a[0], b0);
++            mma16816(acc[0][j][1], a[0], b1);
++        }
++    }
++    tf_common::cp_wait<0>();
++}
++
++template <int CB, int NT, int W, int STAGES, int PASSES, bool SHARED_IN, bool W8_SPLIT2_TREE = false>
++__device__ __forceinline__ void dec_body_ring(const GroupedArgs a, int u, int nblock, int zz) {
++    constexpr int M = 16;
++    if (u >= a.ucount[0]) return;
++    const int TILES = (a.maxm + M - 1) / M;
++    const int mtile = zz % TILES;
++    const int split = (zz / TILES) % a.sk;
++    const int mat = zz / TILES / a.sk;
++    const half* X = SHARED_IN ? a.x0 : (mat ? a.x1 : a.x0);
++    const int e = a.standard ? a.uids[3 * u] : a.uids[u];
++    if (a.standard && e == a.skip) return;
++    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.tp1[e] : a.tp0[e]);
++    const int k2 = mat ? a.k2_1[e] : a.k2_0[e];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4);
++
++    constexpr int RING = STAGES * NT * tile_words<DEC_RING_K2>();
++    constexpr int PN = NT / PASSES;
++    constexpr int RED = W * M * PN * 16;
++    __shared__ __align__(16) uint32_t sh[W * RING > RED ? W * RING : RED];
++    __shared__ int rows_sh[M];
++    if (threadIdx.x < M) {
++        const int m = mtile * M + threadIdx.x;
++        const int count = a.standard ? a.uids[3 * u + 2] : a.maxm;
++        const int first = a.standard ? a.uids[3 * u + 1] : u * a.maxm;
++        const int code = m < count ? a.members[first + m] : -1;
++        rows_sh[threadIdx.x] = a.standard ? code : (code >= 0 ? (code >> 5) * a.slots + (code & 31) : -1);
++    }
++    __syncthreads();
++    if (rows_sh[0] < 0) return;
++    const int r0[1] = {rows_sh[g]}, r1[1] = {rows_sh[g + 8]};
++    const int xr0 = r0[0] < 0 ? 0 : (SHARED_IN ? r0[0] / a.slots : r0[0]);
++    const int xr1 = r1[0] < 0 ? 0 : (SHARED_IN ? r1[0] / a.slots : r1[0]);
++    const half* x0[1] = {X + (size_t)xr0 * a.k + 2 * t};
++    const half* x1[1] = {X + (size_t)xr1 * a.k + 2 * t};
++    const int per_warp = (a.k >> 4) / a.sk / W;
++    const int kt0 = split * (per_warp * W) + warp * per_warp;
++    const int nt0 = nblock * NT;
++
++    float acc[1][NT][2][4];
++#pragma unroll
++    for (int i = 0; i < NT; ++i)
++#pragma unroll
++        for (int h = 0; h < 2; ++h)
++#pragma unroll
++            for (int c = 0; c < 4; ++c) acc[0][i][h][c] = 0.f;
++
++    switch (k2) {
++        case 4:
++            warp_tiles_ring_fast<CB, 4, NT, STAGES>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            break;
++        case 6:
++            warp_tiles_ring_fast<CB, 6, NT, STAGES>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            break;
++        case 8:
++            warp_tiles_ring_fast<CB, 8, NT, STAGES>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            break;
++        default:
++            __trap();
++    }
++
++    float (*red)[M][PN * 16] = reinterpret_cast<float (*)[M][PN * 16]>(sh);
++#pragma unroll
++    for (int pass = 0; pass < PASSES; ++pass) {
++        __syncthreads();
++#pragma unroll
++        for (int ii = 0; ii < PN; ++ii) {
++            const int i = pass * PN + ii;
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int col = ii * 16 + h * 8 + 2 * t;
++                red[warp][g][col] = acc[0][i][h][0];
++                red[warp][g][col + 1] = acc[0][i][h][1];
++                red[warp][g + 8][col] = acc[0][i][h][2];
++                red[warp][g + 8][col + 1] = acc[0][i][h][3];
++            }
++        }
++        __syncthreads();
++        for (int idx = threadIdx.x; idx < M * PN * 16; idx += W * 32) {
++            const int row = idx / (PN * 16), col = idx % (PN * 16);
++            const int r = rows_sh[row];
++            if (r < 0) continue;
++            float s;
++            if constexpr (W == 8 && W8_SPLIT2_TREE) {
++                float s0 = red[0][row][col];
++                s0 += red[1][row][col];
++                s0 += red[2][row][col];
++                s0 += red[3][row][col];
++                float s1 = red[4][row][col];
++                s1 += red[5][row][col];
++                s1 += red[6][row][col];
++                s1 += red[7][row][col];
++                s = s0 + s1;
++            } else {
++                s = red[0][row][col];
++#pragma unroll
++                for (int w = 1; w < W; ++w) s += red[w][row][col];
++            }
++            a.z[(((size_t)mat * a.sk + split) * a.p + r) * a.n + (nt0 + pass * PN) * 16 + col] = s;
++        }
++    }
++}
++
+ }  // namespace tf_exl3
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index a9c1f5589..3dbfabf2f 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -49,7 +49,7 @@ pub const Layer = struct {
+ 
+ /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+ /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
+-pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
++pub const Proj = struct { f: Function, cols: usize, threads: u32 = 128, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
+ 
+ /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
+ pub const Items = struct {
+@@ -309,7 +309,7 @@ pub const Experts = struct {
+         g.add(skip_a);
+         const gx: u32 = @intCast(nx);
+         const gy: u32 = @intCast(w / pg.cols);
+-        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
++        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = pg.threads, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -351,7 +351,7 @@ pub const Experts = struct {
+         dn.add(skip_a);
+         const dx: u32 = @intCast(nx);
+         const dy: u32 = @intCast(d / pd.cols);
+-        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
++        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = pd.threads, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 23ab2a4f4..f5bdc717f 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -43,6 +43,9 @@ const Fast = struct {
+     dn_fuse: ?[3]cuda.Function = null, // TF_INKLING2_DOWN_FUSE: dn with tf_exl3_slots_combine in its epilogue
+     nb: ?Nb = null, // TF_INKLING2_PROMPT_NB: the 64-member kernels with the item's 16-member blocks fixed at compile time
+     combine_nd: ?cuda.Function = null, // TF_INKLING2_EXL3_NO_SLOT_ROWS: tf_exl3_down_combine_nd (no dead slot-row stores)
++    combine_nd_bf16: ?cuda.Function = null, // TF_INKLING2_EXL3_COMBINE_BF16: direct BF16 out for RoCE allReduceBf16 (0-ULP)
++    dec_w8_si: ?cuda.Function = null, // TF_INKLING2_EXL3_DEC_W8: unified 8-warp ring-only SI gate/up (sk=1, 0-ULP vs g_sk=2)
++    dec_dn_t: ?cuda.Function = null, // TF_INKLING2_EXL3_DEC_DN: swapped 4-warp ring-only down for all rows (0-ULP vs grouped_1/dec_1)
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
+@@ -58,6 +61,9 @@ const Fast = struct {
+             .rot_rows = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_SHARED_IN", true)) try m.function("tf_exl3_experts_rot_rows") else null,
+             .dn_fuse = if (try fuseFromEnv()) .{ try m.function("tf_exl3_prompt_down_k4_fuse"), try m.function("tf_exl3_prompt_down_k6_fuse"), try m.function("tf_exl3_prompt_down_fuse") } else null,
+             .combine_nd = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_NO_SLOT_ROWS", true)) try m.function("tf_exl3_down_combine_nd") else null,
++            .combine_nd_bf16 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_COMBINE_BF16", true)) try m.function("tf_exl3_down_combine_nd_bf16") else null,
++            .dec_w8_si = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_W8", true)) try m.function("tf_exl3_grouped_dec_w8_1_si") else null,
++            .dec_dn_t = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_DN", true)) try m.function("tf_exl3_grouped_dec_dn_1t") else null,
+             .nb = if (try @import("sys").environment.read(bool, "TF_INKLING2_PROMPT_NB", true)) .{
+                 .gu = .{ try m.function("tf_exl3_prompt_gu_capped_nb_k4"), try m.function("tf_exl3_prompt_gu_capped_nb_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+                 .dn = .{ try m.function("tf_exl3_prompt_down_nb_k4"), try m.function("tf_exl3_prompt_down_nb_k6"), try m.function("tf_exl3_prompt_down_nb") },
+@@ -331,7 +337,15 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+     if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16);
+     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
+     var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
+-    if (e.fast) |f| it.combine = f.combine_nd;
++    var out_bf16 = false;
++    if (e.fast) |f| {
++        if (want_bf16 and wts != 0 and f.combine_nd_bf16 != null) {
++            it.combine = f.combine_nd_bf16;
++            out_bf16 = true;
++        } else {
++            it.combine = f.combine_nd;
++        }
++    }
+     // below the prompt kernels' rows only: at 1,024 rows and up full 16-member items read twice the activations a
+     // weight tile on 64 columns, and core's 128-column kernel is ahead
+     if (e.fast) |f| if (l.codebook == .mcg and rows < prompt_from) {
+@@ -341,16 +355,26 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+         if (core & 1 == 0) {
+             const use_si = f.rot_rows != null and l.shared_gu_in;
+             if (use_si) it.rot_rows = f.rot_rows;
+-            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+-            if (l.dims % 64 == 0) {
+-                it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
++            if (use_si and f.dec_w8_si != null and l.dims % 128 == 0 and promptWidth(l.uniform_k2_gu) != null) {
++                it.gu = .{ .f = f.dec_w8_si.?, .cols = 64, .threads = 256, .pdl = e.pdl, .swap = false };
++                it.g_sk_override = 1;
++            } else {
++                it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++                if (l.dims % 64 == 0) {
++                    it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
++                }
++            }
++        }
++        if (core & 2 == 0) {
++            if (f.dec_dn_t != null and promptWidth(l.uniform_k2_d) != null) {
++                it.dn = .{ .f = f.dec_dn_t.?, .cols = 64, .pdl = e.pdl, .swap = true };
++            } else if (rows > 1) {
++                it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+             }
+         }
+-        // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+-    return false;
++    return out_bf16;
+ }
+ 
+ fn go(f: cuda.Function, s: cuda.Stream, grid: [3]usize, threads: u32, values: anytype) !void {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b2e4fded2..d56dfe2ea 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -234,6 +234,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_COMBINE_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped decode down combine writes BF16 directly for one-round RoCE allReduceBf16, tf_exl3_down_combine_nd_bf16; 0-ULP vs FP32+allReduceF32ToBf16; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_EXL3_DEC_W8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: uniform 2/3/4-bit mcg gate/up decode uses unified 8-warp ring-only tf_exl3_grouped_dec_w8_1_si with sk=1 across all rows; 0-ULP vs stock W=4 g_sk=2; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_EXL3_DEC_DN", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: uniform 2/3/4-bit mcg down decode uses swapped 4-warp ring-only tf_exl3_grouped_dec_dn_1t for all rows including r=1; 0-ULP vs grouped_1/dec_1; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: head-sized int8 row dots at 5 to 16 rows take kernels with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_DENSE_X", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: mid-size int8 row dots at 4 rows and more take tf_ink2_q8dot_r4_c2_x, full block rows with the row count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_ATTN_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's hold attention at 48 query rows a key head takes tf_ink2s_attn_f, the query and complete-tile key counts fixed and conflict-free key rows; the same bits; unset or blank is 1)" },
+-- 
+2.43.0
+
