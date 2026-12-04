@@ -1,0 +1,57 @@
+From e43780917010527e4fca0bca3d6acd56a133ccc3 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 23:59:21 +0500
+Subject: [PATCH 115/115] inkling2: fix CoW x prefill_many test import and
+ Phase-2 copy-count window
+
+---
+ zig/src/families/inkling2/cow_cache_test.zig | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/cow_cache_test.zig b/zig/src/families/inkling2/cow_cache_test.zig
+index 80a3c1152..8a18842bd 100644
+--- a/zig/src/families/inkling2/cow_cache_test.zig
++++ b/zig/src/families/inkling2/cow_cache_test.zig
+@@ -7,6 +7,7 @@ const cfg = @import("shape.zig");
+ const fw = @import("forward.zig");
+ const kept = @import("kept.zig");
+ const follow = @import("follow.zig");
++const engine = @import("engine.zig");
+ const ink_lanes = @import("lanes.zig");
+ const native = @import("native.zig");
+ const kernels = @import("kernels.zig");
+@@ -743,7 +744,6 @@ test "cow_cache x prefill_many: 2 concurrent slots sharing 40K partial-tail pref
+     try std.testing.expectEqual(@as(usize, 2), decoded.len);
+ 
+     // Execute Engine.prefillMany Phase 1 (restore all) + Phase 2 (ensureWritablePages all) on Rank 0 and Follower.
+-    FakeDriver.clearCopies();
+     // Rank 0
+     for (parts) |p| {
+         const w = store0.where(p.from).?;
+@@ -754,6 +754,7 @@ test "cow_cache x prefill_many: 2 concurrent slots sharing 40K partial-tail pref
+     }
+     // After Phase 1, both slots share snap 42's tail page -> refcount == 3 (snap + slot 0 + slot 1).
+     try std.testing.expectEqual(@as(u32, 3), st0.page_refs[snap_tail_phys]);
++    FakeDriver.clearCopies();
+     for (parts) |p| {
+         try st0.ensureWritablePages(&d, stream, p.slot, p.start, p.total_len + engine.window_rows, &store0);
+     }
+@@ -761,7 +762,6 @@ test "cow_cache x prefill_many: 2 concurrent slots sharing 40K partial-tail pref
+     try std.testing.expectEqual(@as(usize, 64), FakeDriver.copy_count);
+ 
+     // Follower (Rank 1) runs identically from decoded wire payload.
+-    FakeDriver.clearCopies();
+     for (decoded) |p| {
+         const w = store1.where(p.from).?;
+         try std.testing.expect(w.detached and w.at == p.start);
+@@ -769,6 +769,7 @@ test "cow_cache x prefill_many: 2 concurrent slots sharing 40K partial-tail pref
+         st1.slot_active[p.slot] = true;
+         store1.overwrite(p.slot, p.start);
+     }
++    FakeDriver.clearCopies();
+     for (decoded) |p| {
+         try st1.ensureWritablePages(&d, stream, p.slot, p.start, p.total_len + engine.window_rows, &store1);
+     }
+-- 
+2.43.0
+

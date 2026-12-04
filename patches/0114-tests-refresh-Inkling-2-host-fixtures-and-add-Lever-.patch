@@ -1,0 +1,692 @@
+From 799b20aa0bb35f32b3d6c613742ef34f5e5df35b Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 23:02:34 +0500
+Subject: [PATCH 110/115] tests: refresh Inkling 2 host fixtures and add Lever
+ 5 prefill_many, piggyback, follow, and parity unit tests
+
+---
+ zig/src/core/lane_host_many_test.zig       | 301 +++++++++++++++++++++
+ zig/src/families/inkling2/admit_test.zig   |   2 +-
+ zig/src/families/inkling2/engine.zig       |  67 +++++
+ zig/src/families/inkling2/follow.zig       |  71 +++++
+ zig/src/families/inkling2/forward_test.zig |  88 ++++++
+ zig/src/families/inkling2/kernels_test.zig |  13 +
+ zig/src/families/inkling2/lanes.zig        |   8 +
+ zig/src/native/cuda_bound.zig              |  10 +-
+ zig/src/platform/environment_test.zig      |  10 +
+ 9 files changed, 568 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/core/lane_host_many_test.zig b/zig/src/core/lane_host_many_test.zig
+index ad737d3c6..3a418b3b0 100644
+--- a/zig/src/core/lane_host_many_test.zig
++++ b/zig/src/core/lane_host_many_test.zig
+@@ -232,3 +232,304 @@ test "a successful prompt batch followed by one first-token or draft error leave
+         try std.testing.expectEqual(@as(usize, 0), core.activeCount());
+     }
+ }
++
++const WarmSnaps = struct {
++    fn bytes(_: *anyopaque, at: u32) u64 {
++        return 64 + 4 * @as(u64, at);
++    }
++    fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!@import("prompt_cache.zig").Saved {
++        const f: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        return f.save(@ptrCast(@alignCast(owner.?)), at);
++    }
++    fn restore(_: *anyopaque, _: ?*anyopaque, _: @import("prompt_cache.zig").Saved) anyerror!void {
++        return error.BackendRestores;
++    }
++    fn drop(ptr: *anyopaque, saved: @import("prompt_cache.zig").Saved) void {
++        const f: *lanes.fake.Fake = @ptrCast(@alignCast(ptr));
++        f.drop(saved);
++    }
++};
++const warm_snap_vtable: @import("prompt_cache.zig").Snapshots.VTable = .{
++    .bytes = WarmSnaps.bytes,
++    .save = WarmSnaps.save,
++    .restore = WarmSnaps.restore,
++    .drop = WarmSnaps.drop,
++};
++
++test "lever5: 4x500 warm-turns pack into 1 prefill_many pass and 6x500 splits cleanly at many_budget=2048" {
++    const pc = @import("prompt_cache.zig");
++    const prefix_len: usize = 2000;
++    const delta_len: usize = 500;
++    const full_len = prefix_len + delta_len;
++    const prefix = try gpa.alloc(u32, prefix_len);
++    defer gpa.free(prefix);
++    for (prefix, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % lanes.fake.vocab);
++
++    for ([_]usize{ 4, 6 }) |batch_n| {
++        var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++        defer cfg.deinit(gpa);
++        var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 2 };
++        defer target.deinit();
++        var clock: lanes.fake.FixedClock = .{};
++        var core = lanes.Engine.init(gpa, &cfg, target.piggybacked(), clock.clock());
++        defer core.deinit();
++        var store = pc.Store.init(gpa, .{ .ptr = &target, .vtable = &warm_snap_vtable }, .{ .planned = true, .grid = 1000 }, 1 << 20);
++        defer store.deinit();
++        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 8 });
++        host.cache = &store;
++        host.advertiseCache(&store);
++        defer {
++            @import("lane_host_end.zig").closeAll(&host);
++            host.stop();
++        }
++        // Seed the prompt cache with the shared 2000-token prefix (history_len = 2000 places the cache mark at 2000).
++        const seed_prompt = try gpa.alloc(u32, prefix_len + 4);
++        defer gpa.free(seed_prompt);
++        @memcpy(seed_prompt[0..prefix_len], prefix);
++        @memcpy(seed_prompt[prefix_len..], &[_]u32{ 1, 2, 3, 4 });
++        var seed_box: Box = .{};
++        defer seed_box.tokens.deinit(gpa);
++        const seed_req: Request = .{ .prompt = seed_prompt, .max_tokens = 1, .history_len = prefix_len, .drafts = false };
++        try host.engine().submit(100, &seed_req, .{ .ctx = &seed_box, .event = Box.event });
++        try std.testing.expect(host.admitOne());
++        while (host.filling.items.len > 0) _ = @import("lane_host_fill.zig").step(&host, 0);
++        while (core.activeCount() > 0) try core.step();
++        @import("lane_host_end.zig").deliverPending(&host);
++        try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
++        target.many_passes = 0;
++        target.many_streams = 0;
++
++        // Queue batch_n concurrent warm-turns (each 2000 cached + 500 uncached delta).
++        var prompts = try gpa.alloc([]u32, batch_n);
++        defer {
++            for (prompts) |p| gpa.free(p);
++            gpa.free(prompts);
++        }
++        var reqs = try gpa.alloc(Request, batch_n);
++        defer gpa.free(reqs);
++        var boxes = try gpa.alloc(Box, batch_n);
++        defer {
++            for (boxes) |*b| b.tokens.deinit(gpa);
++            gpa.free(boxes);
++        }
++        for (0..batch_n) |i| {
++            prompts[i] = try gpa.alloc(u32, full_len);
++            @memcpy(prompts[i][0..prefix_len], prefix);
++            for (0..delta_len) |j| prompts[i][prefix_len + j] = @intCast((j + i * 13 + 5) % lanes.fake.vocab);
++            reqs[i] = .{ .prompt = prompts[i], .max_tokens = 6, .drafts = false };
++            boxes[i] = .{};
++            try host.engine().submit(@intCast(i + 1), &reqs[i], .{ .ctx = &boxes[i], .event = Box.event });
++        }
++        while (host.admitOne()) {}
++        while (core.activeCount() > 0 or host.filling.items.len > 0) {
++            if (host.filling.items.len > 0) @import("lane_host_fill.zig").run(&host);
++            if (core.activeCount() > 0) try core.step();
++            @import("lane_host_end.zig").deliverPending(&host);
++        }
++        // 4x500 = 2000 <= 2048 -> 1 prefill_many pass; 6x500 = 3000 -> 2 passes (4x500 then 2x500)
++        const want_passes: usize = if (batch_n == 4) 1 else 2;
++        try std.testing.expectEqual(want_passes, target.many_passes);
++        try std.testing.expectEqual(batch_n, target.many_streams);
++        for (0..batch_n) |i| {
++            try std.testing.expectEqual(Reason.length, boxes[i].done.?);
++            try std.testing.expectEqual(@as(usize, 6), boxes[i].tokens.items.len);
++            try expectOwn(prompts[i], boxes[i].tokens.items);
++        }
++    }
++}
++
++test "lever5: Drafted wrapper forwards prefill_many for 4 concurrent prompts with exact parity" {
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 2, .head_accepts = 2 };
++    defer target.deinit();
++    var drafter: lanes.drafted_fixture.FakeDrafter = .{ .facts_ = .{ .depth = 4, .step_ms = 0.5 } };
++    defer drafter.deinit();
++    var wrapped = try lanes.drafted.Drafted.init(gpa, target.piggybacked(), drafter.drafter());
++    defer wrapped.deinit();
++    const wb = wrapped.backend();
++    try std.testing.expect(wb.vtable.prefill_many != null);
++    try std.testing.expect(wb.vtable.many_resumes);
++    try std.testing.expectEqual(@as(u32, 2048), wb.vtable.many_budget);
++    try std.testing.expect(wb.vtable.prefill_with_verify != null);
++
++    var cfg = try lanes.Config.init(gpa, wrapped.facts(lanes.drafted_fixture.base()), 8, 7);
++    defer cfg.deinit(gpa);
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, wb, clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++    defer {
++        @import("lane_host_end.zig").closeAll(&host);
++        host.stop();
++    }
++    var prompts: [4][16]u32 = undefined;
++    var reqs: [4]Request = undefined;
++    var boxes: [4]Box = @splat(.{});
++    defer for (&boxes) |*b| b.tokens.deinit(gpa);
++    for (0..4) |i| {
++        for (&prompts[i], 0..) |*t, j| t.* = @intCast((i * 19 + j * 5 + 1) % lanes.fake.vocab);
++        reqs[i] = .{ .prompt = &prompts[i], .max_tokens = 12, .drafts = true };
++        try host.engine().submit(@intCast(i + 1), &reqs[i], .{ .ctx = &boxes[i], .event = Box.event });
++    }
++    while (host.admitOne()) {}
++    while (core.activeCount() > 0 or host.filling.items.len > 0) {
++        if (host.filling.items.len > 0) @import("lane_host_fill.zig").run(&host);
++        if (core.activeCount() > 0) try core.step();
++        @import("lane_host_end.zig").deliverPending(&host);
++    }
++    try std.testing.expectEqual(@as(usize, 1), target.many_passes);
++    try std.testing.expectEqual(@as(usize, 4), target.many_streams);
++    try std.testing.expectEqual(@as(u32, 4), drafter.opens);
++    for (0..4) |i| {
++        try std.testing.expectEqual(Reason.length, boxes[i].done.?);
++        try std.testing.expectEqual(@as(usize, 12), boxes[i].tokens.items.len);
++        try expectOwn(&prompts[i], boxes[i].tokens.items);
++    }
++}
++
++test "lever5: piggybacked decode-in-prefill advances active decoder on every chunk with zero starvation and exact parity" {
++    const fill = @import("lane_host_fill.zig");
++    const ends = @import("lane_host_end.zig");
++
++    for ([_]bool{ false, true }) |use_drafted| {
++        var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 6, .head_accepts = 2 };
++        defer target.deinit();
++        var drafter: lanes.drafted_fixture.FakeDrafter = .{ .facts_ = .{ .depth = 4, .step_ms = 0.5 } };
++        defer drafter.deinit();
++        var wrapped = if (use_drafted) try lanes.drafted.Drafted.init(gpa, target.piggybacked(), drafter.drafter()) else undefined;
++        defer if (use_drafted) wrapped.deinit();
++
++        const backend = if (use_drafted) wrapped.backend() else target.piggybacked();
++        var model = lanes.drafted_fixture.base();
++        if (!use_drafted) {
++            model.mtp = true;
++            model.speculate = true;
++            model.drafts = 4;
++        }
++        var cfg = try lanes.Config.init(gpa, if (use_drafted) wrapped.facts(lanes.drafted_fixture.base()) else model, 8, 7);
++        defer cfg.deinit(gpa);
++        var clock: lanes.fake.FixedClock = .{};
++        var core = lanes.Engine.init(gpa, &cfg, backend, clock.clock());
++        defer core.deinit();
++        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++        defer {
++            ends.closeAll(&host);
++            host.stop();
++        }
++
++        // 1. Admit and open an active decode client first (short prompt -> enters live decode).
++        const dec_prompt = [_]u32{ 5, 9, 13, 17, 21, 25, 29, 33 };
++        const dec_req: Request = .{ .prompt = &dec_prompt, .max_tokens = 32, .drafts = true };
++        var dec_box: Box = .{};
++        defer dec_box.tokens.deinit(gpa);
++        try host.engine().submit(1, &dec_req, .{ .ctx = &dec_box, .event = Box.event });
++        try std.testing.expect(host.admitOne());
++        while (host.filling.items.len > 0) _ = fill.step(&host, 0);
++        try std.testing.expectEqual(@as(usize, 1), core.activeCount());
++        const tokens_before_long = dec_box.tokens.items.len;
++        try std.testing.expect(tokens_before_long >= 1);
++
++        // 2. Submit a long multi-chunk prefill (3000 tokens > many_rows=2048 -> chunked fill).
++        const long_prompt = try gpa.alloc(u32, 3000);
++        defer gpa.free(long_prompt);
++        for (long_prompt, 0..) |*t, i| t.* = @intCast((i * 11 + 2) % lanes.fake.vocab);
++        const long_req: Request = .{ .prompt = long_prompt, .max_tokens = 10, .drafts = true };
++        var long_box: Box = .{};
++        defer long_box.tokens.deinit(gpa);
++        try host.engine().submit(2, &long_req, .{ .ctx = &long_box, .event = Box.event });
++        try std.testing.expect(host.admitOne());
++        try std.testing.expectEqual(@as(usize, 1), host.filling.items.len);
++
++        // 3. Drive ONLY fill.step (NO separate core.step!) across every prefill chunk:
++        //    the active decode client MUST advance on EVERY single chunk via piggybacking!
++        var chunks_run: usize = 0;
++        var prev_emitted = dec_box.tokens.items.len;
++        while (host.filling.items.len > 0) {
++            _ = fill.step(&host, 0);
++            chunks_run += 1;
++            if (dec_box.done == null) {
++                try std.testing.expect(dec_box.tokens.items.len > prev_emitted);
++                prev_emitted = dec_box.tokens.items.len;
++            }
++        }
++        try std.testing.expectEqual(@as(usize, 6), chunks_run);
++        try std.testing.expect(target.piggyback_passes >= 5);
++        try std.testing.expect(target.piggyback_decode_rows > 0);
++        // Cut-draft rollback happened inside piggybacked passes (head_accepts = 2 < depth = 4)
++        try std.testing.expect(target.keep_calls >= target.piggyback_passes);
++
++        // 4. Finish remaining decode rounds and verify bit-exact parity for both streams.
++        while (core.activeCount() > 0) {
++            try core.step();
++            ends.deliverPending(&host);
++        }
++        try std.testing.expectEqual(Reason.length, dec_box.done.?);
++        try std.testing.expectEqual(@as(usize, 32), dec_box.tokens.items.len);
++        try expectOwn(&dec_prompt, dec_box.tokens.items);
++        try std.testing.expectEqual(Reason.length, long_box.done.?);
++        try std.testing.expectEqual(@as(usize, 10), long_box.tokens.items.len);
++        try expectOwn(long_prompt, long_box.tokens.items);
++    }
++}
++
++test "lever5: PiggybackRefused fallback and mid-prefill cancel preserve decoder drafts and exact parity" {
++    const fill = @import("lane_host_fill.zig");
++    const ends = @import("lane_host_end.zig");
++
++    for ([_]bool{ false, true }) |do_cancel| {
++        var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 4, .head_accepts = 2, .refuse_piggyback = !do_cancel };
++        defer target.deinit();
++        var drafter: lanes.drafted_fixture.FakeDrafter = .{ .facts_ = .{ .depth = 4, .step_ms = 0.5 } };
++        defer drafter.deinit();
++        var wrapped = try lanes.drafted.Drafted.init(gpa, target.piggybacked(), drafter.drafter());
++        defer wrapped.deinit();
++        var cfg = try lanes.Config.init(gpa, wrapped.facts(lanes.drafted_fixture.base()), 8, 7);
++        defer cfg.deinit(gpa);
++        var clock: lanes.fake.FixedClock = .{};
++        var core = lanes.Engine.init(gpa, &cfg, wrapped.backend(), clock.clock());
++        defer core.deinit();
++        var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4 });
++        defer {
++            ends.closeAll(&host);
++            host.stop();
++        }
++
++        const dec_prompt = [_]u32{ 4, 8, 12, 16, 20, 24 };
++        const dec_req: Request = .{ .prompt = &dec_prompt, .max_tokens = 24, .drafts = true };
++        var dec_box: Box = .{};
++        defer dec_box.tokens.deinit(gpa);
++        try host.engine().submit(1, &dec_req, .{ .ctx = &dec_box, .event = Box.event });
++        try std.testing.expect(host.admitOne());
++        while (host.filling.items.len > 0) _ = fill.step(&host, 0);
++
++        const long_prompt = try gpa.alloc(u32, 3000);
++        defer gpa.free(long_prompt);
++        for (long_prompt, 0..) |*t, i| t.* = @intCast((i * 13 + 7) % lanes.fake.vocab);
++        const long_req: Request = .{ .prompt = long_prompt, .max_tokens = 8, .drafts = true };
++        var long_box: Box = .{};
++        defer long_box.tokens.deinit(gpa);
++        try host.engine().submit(2, &long_req, .{ .ctx = &long_box, .event = Box.event });
++        try std.testing.expect(host.admitOne());
++
++        var step_i: usize = 0;
++        while (host.filling.items.len > 0) : (step_i += 1) {
++            if (do_cancel and step_i == 2) host.engine().cancel(2);
++            _ = fill.step(&host, 0);
++        }
++        while (core.activeCount() > 0) {
++            try core.step();
++            ends.deliverPending(&host);
++        }
++        try std.testing.expectEqual(Reason.length, dec_box.done.?);
++        try std.testing.expectEqual(@as(usize, 24), dec_box.tokens.items.len);
++        try expectOwn(&dec_prompt, dec_box.tokens.items);
++        if (do_cancel) {
++            try std.testing.expectEqual(Reason.cancelled, long_box.done.?);
++            try std.testing.expect(target.piggyback_passes >= 2);
++        } else {
++            try std.testing.expectEqual(Reason.length, long_box.done.?);
++            try std.testing.expectEqual(@as(usize, 8), long_box.tokens.items.len);
++            try expectOwn(long_prompt, long_box.tokens.items);
++            try std.testing.expectEqual(@as(usize, 0), target.piggyback_passes);
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/admit_test.zig b/zig/src/families/inkling2/admit_test.zig
+index 235eb9162..737b8be9d 100644
+--- a/zig/src/families/inkling2/admit_test.zig
++++ b/zig/src/families/inkling2/admit_test.zig
+@@ -31,7 +31,7 @@ test "inkling2 admission: GB10 at two ranks only, read from the device before an
+     Fake.sm = 121;
+     try admit.check(&ctx, 2);
+     try admit.check(&ctx, 4);
+-    for ([_]usize{ 1, 3, 8 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
++    for ([_]usize{ 1, 3, 5, 8 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
+     for ([_]u32{ 80, 90, 100, 120, 122 }) |sm| {
+         Fake.sm = sm;
+         try t.expectError(error.Inkling2RequiresSm121, admit.check(&ctx, 2));
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 808ce01b6..69326730b 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -1168,3 +1168,70 @@ test "engine: partialSlots keeps pass_rows=4096/8192/16384 unshrunk across 64K,
+     try std.testing.expectEqual(@as(usize, 8192), tailAt(wide8_rows, 0, &.{}, wide8_rows + from));
+     try std.testing.expectEqual(@as(usize, 14336), tailAt(wide16_rows, 0, &.{}, wide16_rows + from - 1));
+ }
++
++test "engine: piggyback parity matrix enables auto only on lossless BF16 activations (NVFP4 vs EXL3)" {
++    const lossless: QuantFlags = .{};
++    const nvfp4_tc: QuantFlags = .{ .modelopt_tc = true };
++    const dense_mx: QuantFlags = .{ .dense_mxfp8 = true };
++    const exl3_mx: QuantFlags = .{ .exl3_mxfp8 = true };
++    try std.testing.expect(isLosslessPromptActivations(lossless));
++    try std.testing.expect(!isLosslessPromptActivations(nvfp4_tc));
++    try std.testing.expect(!isLosslessPromptActivations(dense_mx));
++    try std.testing.expect(!isLosslessPromptActivations(exl3_mx));
++
++    // auto enables piggybacking strictly when prompt activations have zero FP4/MXFP8 quantization
++    try std.testing.expect(resolvePiggyback(.auto, lossless));
++    try std.testing.expect(!resolvePiggyback(.auto, nvfp4_tc));
++    try std.testing.expect(!resolvePiggyback(.auto, dense_mx));
++    try std.testing.expect(!resolvePiggyback(.auto, exl3_mx));
++    // explicit off always disables; explicit on forces even with lossy quant
++    try std.testing.expect(!resolvePiggyback(.off, lossless));
++    try std.testing.expect(resolvePiggyback(.on, nvfp4_tc));
++    try std.testing.expect(resolvePiggyback(.on, dense_mx));
++    try std.testing.expect(resolvePiggyback(.on, exl3_mx));
++
++    try std.testing.expectEqual(PiggybackMode.auto, piggybackModeFromWord(null));
++    try std.testing.expectEqual(PiggybackMode.auto, piggybackModeFromWord(0));
++    try std.testing.expectEqual(PiggybackMode.off, piggybackModeFromWord(1));
++    try std.testing.expectEqual(PiggybackMode.on, piggybackModeFromWord(2));
++    try std.testing.expectEqual(PiggybackMode.off, piggybackModeFromWord(3));
++    try std.testing.expectEqual(PiggybackMode.on, piggybackModeFromWord(4));
++}
++
++test "engine: lookupChunkTap tracks per-slot row0 offsets in taps_p without cross-slot contamination" {
++    const taps = [_]ChunkTap{
++        .{ .row0 = 0, .at = 0, .rows = 500, .gen = 9 },
++        .{ .row0 = 500, .at = 20000, .rows = 500, .gen = 9 },
++        .{ .row0 = 1000, .at = 4096, .rows = 500, .gen = 9 },
++        .{ .row0 = 1500, .at = 100000, .rows = 500, .gen = 9 },
++    };
++    try std.testing.expectEqual(@as(?usize, 0), lookupChunkTap(taps[0], 9, 0, 499));
++    try std.testing.expectEqual(@as(?usize, 500), lookupChunkTap(taps[1], 9, 20000, 499));
++    try std.testing.expectEqual(@as(?usize, 999), lookupChunkTap(taps[1], 9, 20499, 1));
++    try std.testing.expectEqual(@as(?usize, 1510), lookupChunkTap(taps[3], 9, 100010, 20));
++    // Out-of-bounds or stale generation rejected
++    try std.testing.expectEqual(@as(?usize, null), lookupChunkTap(taps[1], 9, 19999, 2));
++    try std.testing.expectEqual(@as(?usize, null), lookupChunkTap(taps[1], 9, 20000, 501));
++    try std.testing.expectEqual(@as(?usize, null), lookupChunkTap(taps[1], 10, 20000, 10));
++}
++
++test "engine: Lever 5 environment knobs validate cleanly in the inkling2 scope" {
++    const env = @import("sys").environment;
++    try std.testing.expectEqual(@as(?u64, 0), try env.parse("TF_INKLING2_PREFILL_MANY", "0"));
++    try std.testing.expectEqual(@as(?u64, 1), try env.parse("TF_INKLING2_PREFILL_MANY", "1"));
++    try std.testing.expectError(error.InvalidEnvironment, env.parse("TF_INKLING2_PREFILL_MANY", "2"));
++
++    try std.testing.expectEqual(@as(?u64, 0), try env.parse("TF_INKLING2_PIGGYBACK_DECODE", "auto"));
++    try std.testing.expectEqual(@as(?u64, 0), try env.parse("TF_INKLING2_PIGGYBACK_DECODE", "AUTO"));
++    try std.testing.expectEqual(@as(?u64, 1), try env.parse("TF_INKLING2_PIGGYBACK_DECODE", "0"));
++    try std.testing.expectEqual(@as(?u64, 2), try env.parse("TF_INKLING2_PIGGYBACK_DECODE", "1"));
++    try std.testing.expectEqual(@as(?u64, 3), try env.parse("TF_INKLING2_PIGGYBACK_DECODE", "off"));
++    try std.testing.expectEqual(@as(?u64, 4), try env.parse("TF_INKLING2_PIGGYBACK_DECODE", "on"));
++    try std.testing.expectError(error.InvalidEnvironment, env.parse("TF_INKLING2_PIGGYBACK_DECODE", "maybe"));
++
++    try std.testing.expectEqual(@as(?u64, 2048), try env.parse("TF_INKLING2_INTERACTIVE_CHUNK", "2048"));
++    try std.testing.expectEqual(@as(?u64, 64), try env.parse("TF_INKLING2_INTERACTIVE_CHUNK", "64"));
++    try std.testing.expectEqual(@as(?u64, 16384), try env.parse("TF_INKLING2_INTERACTIVE_CHUNK", "16384"));
++    try std.testing.expectError(error.InvalidEnvironment, env.parse("TF_INKLING2_INTERACTIVE_CHUNK", "32"));
++    try std.testing.expectError(error.InvalidEnvironment, env.parse("TF_INKLING2_INTERACTIVE_CHUNK", "32768"));
++}
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 26b0f7042..b069069de 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -619,3 +619,74 @@ test "a step's header is 64 bytes and keeps its fields" {
+     @memcpy(std.mem.asBytes(&back), std.mem.asBytes(&h));
+     try std.testing.expectEqual(h, back);
+ }
++
++test "follow: prefill_many round-trips 4x500 warm-turns with 64-bit snapshot ids and rejects corruption" {
++    var tok0: [500]u32 = undefined;
++    var tok1: [500]u32 = undefined;
++    var tok2: [500]u32 = undefined;
++    var tok3: [500]u32 = undefined;
++    for (0..500) |i| {
++        tok0[i] = @intCast(1000 + i);
++        tok1[i] = @intCast(2000 + i);
++        tok2[i] = @intCast(3000 + i);
++        tok3[i] = @intCast(4000 + i);
++    }
++    var firsts: [4]u32 = undefined;
++    const parts = [_]engine.PromptPart{
++        .{ .slot = 0, .ids = &tok0, .start = 0, .total_len = 500, .from = 0, .first = &firsts[0] },
++        .{ .slot = 2, .ids = &tok1, .start = 20000, .total_len = 20500, .from = (@as(u64, 0x1234_5678) << 32) | 0x9abc_def1, .first = &firsts[1] },
++        .{ .slot = 5, .ids = &tok2, .start = 4096, .total_len = 4596, .from = 42, .first = &firsts[2] },
++        .{ .slot = 1, .ids = &tok3, .start = 100000, .total_len = 100500, .from = 9999999999, .first = &firsts[3] },
++    };
++    var wire: [batch_meta_max + 2048]u32 = undefined;
++    const payload = try encodePrefillMany(&parts, &wire);
++    try std.testing.expectEqual(@as(usize, 6 * 4 + 2000), payload.len);
++
++    var decoded_buf: [engine.max_shared]DecodedPromptPart = undefined;
++    const decoded = try decodePrefillMany(parts.len, payload, &decoded_buf);
++    try std.testing.expectEqual(parts.len, decoded.len);
++    for (parts, decoded) |want, got| {
++        try std.testing.expectEqual(want.slot, got.slot);
++        try std.testing.expectEqual(@as(u32, @intCast(want.start)), got.start);
++        try std.testing.expectEqual(@as(u32, @intCast(want.total_len)), got.total_len);
++        try std.testing.expectEqual(want.from, got.from);
++        try std.testing.expectEqualSlices(u32, want.ids, got.ids);
++    }
++    // Truncation, trailing word, duplicate slot, bad start+len
++    try std.testing.expectError(error.BadStep, decodePrefillMany(4, payload[0 .. payload.len - 1], &decoded_buf));
++    wire[payload.len] = 77;
++    try std.testing.expectError(error.BadStep, decodePrefillMany(4, wire[0 .. payload.len + 1], &decoded_buf));
++    const dup = [_]engine.PromptPart{ parts[0], .{ .slot = 0, .ids = &tok1, .start = 0, .total_len = 500, .from = 0, .first = &firsts[1] } };
++    try std.testing.expectError(error.SlotTwice, encodePrefillMany(&dup, &wire));
++}
++
++test "follow: mixed piggybacked decode+prefill round-trips and enforces slot isolation" {
++    var d0_out: [4]u32 = undefined;
++    var d1_out: [8]u32 = undefined;
++    const d0_ids = [_]u32{ 11, 12, 13, 14 };
++    const d1_ids = [_]u32{ 21, 22, 23, 24, 25, 26, 27, 28 };
++    const parts = [_]engine.Part{
++        .{ .slot = 0, .ids = &d0_ids, .out = &d0_out },
++        .{ .slot = 3, .ids = &d1_ids, .out = &d1_out },
++    };
++    var pf_ids: [2036]u32 = undefined;
++    for (&pf_ids, 0..) |*x, i| x.* = @intCast(50000 + i);
++    var wire: [batch_meta_max + 2048]u32 = undefined;
++    const payload = try encodeMixed(7, 4096, &pf_ids, &parts, &wire);
++    try std.testing.expectEqual(@as(usize, 3 + 2 * 2 + 12 + 2036), payload.len);
++
++    var dec_buf: [engine.max_shared]DecodedMixPart = undefined;
++    const decoded = try decodeMixed(parts.len, payload, &dec_buf);
++    try std.testing.expectEqual(@as(u32, 7), decoded.pf_slot);
++    try std.testing.expectEqual(@as(u32, 4096), decoded.pf_start);
++    try std.testing.expectEqualSlices(u32, &pf_ids, decoded.pf_ids);
++    try std.testing.expectEqual(@as(usize, 2), decoded.parts.len);
++    try std.testing.expectEqual(@as(u32, 0), decoded.parts[0].slot);
++    try std.testing.expectEqualSlices(u32, &d0_ids, decoded.parts[0].ids);
++    try std.testing.expectEqual(@as(u32, 3), decoded.parts[1].slot);
++    try std.testing.expectEqualSlices(u32, &d1_ids, decoded.parts[1].ids);
++
++    // Slot collision between prefill slot and decode slot must be rejected
++    try std.testing.expectError(error.SlotTwice, encodeMixed(3, 0, &pf_ids, &parts, &wire));
++    try std.testing.expectError(error.BadStep, decodeMixed(2, payload[0 .. payload.len - 1], &dec_buf));
++}
+diff --git a/zig/src/families/inkling2/forward_test.zig b/zig/src/families/inkling2/forward_test.zig
+index db541998a..0c07b2fc8 100644
+--- a/zig/src/families/inkling2/forward_test.zig
++++ b/zig/src/families/inkling2/forward_test.zig
+@@ -167,3 +167,91 @@ test "forward: canAsyncRoce gating enforces prefill >2048, TF_INKLING2_ASYNC_ROC
+     f.exchange = .local;
+     try std.testing.expect(!f.canAsyncRoce(p8192));
+ }
++
++test "forward: Buffers.initWith borrows shared_logits without allocating or double-freeing it" {
++    const gpa = std.testing.allocator;
++    var d: cuda.Driver = undefined;
++    d.api.cuMemAlloc_v2 = Fake.alloc;
++    d.api.cuMemFree_v2 = Fake.free;
++    d.api.cuMemsetD8_v2 = Fake.fill;
++    var w: weights.Weights = .{ .gpa = gpa, .d = &d, .config = try cfg.parse(gpa, @embedFile("fixtures/config.json")), .share = undefined };
++    w.share = try shard.Share.of(&w.config, 201088, 0, 2);
++    var layer: weights.Layer = undefined;
++    layer.experts = .{ .exl3 = .{ .layer = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = w.config.experts, .dims = w.config.hidden, .width = 1152, .codebook = .mul1 }, .bits = .{ .lo = 4, .hi = 4 } } };
++    w.layers = (&layer)[0..1];
++    const shape_d: fw.Shape = .{ .rows = 8, .context = 4096, .heads = 6, .kv = 1, .logit_rows = 144 };
++    const shape_p: fw.Shape = .{ .rows = 16, .context = 4096, .heads = 6, .kv = 1, .logit_rows = 144 };
++    Fake.reset(0);
++    var bd = try fw.Buffers.init(gpa, &d, &w, shape_d, null);
++    const after_bd = Fake.made;
++    var bp = try fw.Buffers.initWith(gpa, &d, &w, shape_p, bd.parts, bd.logits);
++    try std.testing.expect(bp.logits.borrowed);
++    try std.testing.expectEqual(bd.logits.ptr, bp.logits.ptr);
++    try std.testing.expectEqual(bd.logits.len, bp.logits.len);
++    const freed_before = Fake.freed;
++    bp.deinit();
++    const freed_after_bp = Fake.freed;
++    bd.deinit();
++    try std.testing.expectEqual(Fake.made, Fake.freed);
++    try std.testing.expectEqual(after_bd, Fake.freed - (freed_after_bp - freed_before));
++}
++
++test "forward: buildGlobalStripes plans per-item stripes for 4x500 warm-turns and mixed decode+prefill" {
++    const kernels = @import("kernels.zig");
++    const c: cfg.Config = .{};
++    const heads: usize = 12; // TP4
++    const group = c.group();
++    // Partials capacity at 256K: prompt_rows(2048) * 12 * 16 = 393,216 slots
++    const slots: usize = 2048 * heads * 16;
++
++    // 1. 4x500 warm-turns at heterogeneous positions (500, 20000, 120000, 250000): zero cross-slot overlap
++    const per_slot: i64 = 1048576;
++    const warm_segs = [_]kernels.Seg{
++        .{ .row0 = 0, .n = 500, .p0 = 0, .pad = 0, .off = 0 * per_slot },
++        .{ .row0 = 500, .n = 500, .p0 = 20000, .pad = 1, .off = 1 * per_slot },
++        .{ .row0 = 1000, .n = 500, .p0 = 120000, .pad = 2, .off = 2 * per_slot },
++        .{ .row0 = 1500, .n = 500, .p0 = 250000, .pad = 3, .off = 3 * per_slot },
++    };
++    const wp = try fw.buildGlobalStripes(&c, false, 0, 2000, heads, group, slots, 250499, &warm_segs);
++    try std.testing.expectEqual(@as(usize, 4), wp.n_stripes);
++    try std.testing.expectEqual(@as(usize, 0), wp.nm);
++    for (warm_segs, 0..) |sg, i| {
++        try std.testing.expect(!wp.meta[i].allow_split);
++        try std.testing.expectEqual(@as(u32, @intCast(sg.row0)), wp.meta[i].row0);
++        try std.testing.expectEqual(@as(u32, @intCast(sg.n)), wp.meta[i].rows);
++        try std.testing.expectEqual(@as(u32, @intCast(sg.p0 + sg.n - 1)), wp.meta[i].last_pos);
++        try std.testing.expectEqual(fw.stride(&c, @intCast(sg.p0 + sg.n - 1)), wp.meta[i].stride);
++        // Device stripe seg resets row0=0 (launch offsets qo/tab/sink/gate/att by meta.row0) and preserves slot & off.
++        try std.testing.expectEqual(@as(i32, 0), wp.segs[i].row0);
++        try std.testing.expectEqual(sg.p0, wp.segs[i].p0);
++        try std.testing.expectEqual(sg.pad, wp.segs[i].pad);
++        try std.testing.expectEqual(sg.off, wp.segs[i].off);
++    }
++    // Item 0 (pos 499) keeps minimum stride 5 while item 3 (pos 250499) needs stride 16.
++    try std.testing.expectEqual(@as(u32, 5), wp.meta[0].stride);
++    try std.testing.expectEqual(@as(u32, 16), wp.meta[3].stride);
++
++    // 2. Mixed piggybacked decode (2 slots: 4 rows at 100K, 8 rows at 240K) + 1 prefill chunk (2036 rows at 900K)
++    const mix_segs = [_]kernels.Seg{
++        .{ .row0 = 0, .n = 4, .p0 = 100000, .pad = 0, .off = 0 * per_slot },
++        .{ .row0 = 4, .n = 8, .p0 = 240000, .pad = 1, .off = 1 * per_slot },
++        .{ .row0 = 12, .n = 2036, .p0 = 900000, .pad = 2, .off = 2 * per_slot },
++    };
++    const mp = try fw.buildGlobalStripes(&c, false, 2, 2048, heads, group, slots, 902035, &mix_segs);
++    try std.testing.expect(mp.n_stripes > 3); // 900K prompt stripes into >= 4 sub-stripes
++    try std.testing.expectEqual(kernels.tileCount(8, group), mp.nm);
++    // Leading 2 stripes are the decode items with allow_split=true
++    try std.testing.expect(mp.meta[0].allow_split and mp.meta[0].row0 == 0 and mp.meta[0].rows == 4);
++    try std.testing.expect(mp.meta[1].allow_split and mp.meta[1].row0 == 4 and mp.meta[1].rows == 8);
++    // Remaining stripes tile the prefill item cleanly from row 12 to row 2048 with allow_split=false
++    var covered: u32 = 12;
++    for (mp.meta[2..mp.n_stripes], mp.segs[2..mp.n_stripes]) |sm, ds| {
++        try std.testing.expect(!sm.allow_split);
++        try std.testing.expectEqual(covered, sm.row0);
++        try std.testing.expectEqual(@as(i32, 2), ds.pad);
++        try std.testing.expectEqual(2 * per_slot, ds.off);
++        try std.testing.expectEqual(@as(i32, @intCast(900000 + (covered - 12))), ds.p0);
++        covered += sm.rows;
++    }
++    try std.testing.expectEqual(@as(u32, 2048), covered);
++}
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index 935d97b1c..be0cf9705 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -107,6 +107,19 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, four, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 96, 4, 64 }, Fake.grids[5]);
+     try t.expectEqual(@as(u32, k.prompt4_shared), Fake.shared[5]);
++    // piggybacked decode stripe (streams = 1, no_prompt = true): takes split/attn_db when partials fit, else attn_fold4 (never prompt4)
++    var dec_stripe = r;
++    dec_stripe.rows = 4;
++    dec_stripe.streams = 1;
++    dec_stripe.no_prompt = true;
++    try k.attend(&kern, s, dec_stripe, l, 64, 4 * 24 * 64 * k.subs, 0, four, 0, 0, 0, 0, 0, 0, null);
++    try t.expectEqual([3]u32{ 1, 4, 64 * k.subs }, Fake.grids[5]);
++    try t.expectEqual(@as(u32, 128), Fake.blocks[5]);
++    try t.expectEqual(@as(u32, 0), Fake.shared[5]);
++    try k.attend(&kern, s, dec_stripe, l, 64, 4 * 24 * 64, 0, four, 0, 0, 0, 0, 0, 0, null);
++    try t.expectEqual([3]u32{ 1, 4, 64 }, Fake.grids[5]);
++    try t.expectEqual(@as(u32, 128), Fake.blocks[5]);
++    try t.expectEqual(@as(u32, 0), Fake.shared[5]);
+ }
+ 
+ test "inkling2 kernels: a stream's caches are 256 bytes a key head and token" {
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index d63926065..ff8b5f895 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -656,6 +656,14 @@ test "lanes: detached CoW snapshot resumes on any free slot without SnapshotElse
+     try std.testing.expectEqual(@as(?anyerror, error.SnapshotElsewhere), s2.reuse_error);
+ }
+ 
++test "lanes: effectiveChunkLimit keeps solo conc=1 at full pass_rows and bounds conc>1 to interactive_chunk" {
++    try std.testing.expectEqual(@as(usize, 4096), effectiveChunkLimit(4096, 2048, false, 0));
++    try std.testing.expectEqual(@as(usize, 2048), effectiveChunkLimit(4096, 2048, true, 0));
++    try std.testing.expectEqual(@as(usize, 512), effectiveChunkLimit(4096, 2048, true, 512));
++    try std.testing.expectEqual(@as(usize, 1024), effectiveChunkLimit(4096, 2048, false, 1024));
++    try std.testing.expectEqual(@as(usize, 2048), effectiveChunkLimit(2048, 4096, true, 0));
++}
++
+ /// TF_INKLING2_VERIFY_TRACE=1: rank 0 logs each verify forward's rows, streams and wall ms (through its sampled rows).
+ pub fn trace() bool {
+     const S = struct {
+diff --git a/zig/src/native/cuda_bound.zig b/zig/src/native/cuda_bound.zig
+index 6348bd024..3d8973d83 100644
+--- a/zig/src/native/cuda_bound.zig
++++ b/zig/src/native/cuda_bound.zig
+@@ -175,7 +175,7 @@ test "every entry the family's backend gives is forwarded, and none it leaves ou
+     readout.readout_finish = struct {
+         fn f(_: *anyopaque, _: *lanes.Stream, _: []u16) anyerror!void {}
+     }.f;
+-    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
++    for ([_]be.Backend{ fake.backend(), fake.stepped(), fake.batchedSteps(), fake.piggybacked(), .{ .ptr = &fake, .vtable = &interrupted }, .{ .ptr = &fake, .vtable = &readout } }) |b| {
+         const w = vtable(H, b.vtable.*);
+         const info = @typeInfo(be.Backend.VTable).@"struct";
+         inline for (info.field_names, info.field_types) |name, T| {
+@@ -220,6 +220,12 @@ test "each forwarded entry calls the family's entry of the same name, once" {
+                 Rec.hit(p, "cancel_prefill");
+             }
+         }.f,
++        .prefill_with_verify = struct {
++            fn f(p: *anyopaque, _: *S, _: u32, _: []const be.Window, _: []be.Verified) anyerror!bool {
++                Rec.hit(p, "prefill_with_verify");
++                return true;
++            }
++        }.f,
+         .first = struct {
+             fn f(p: *anyopaque, _: *S, _: u64) anyerror!u64 {
+                 Rec.hit(p, "first");
+@@ -344,6 +350,8 @@ test "each forwarded entry calls the family's entry of the same name, once" {
+     try w.cancel_prefill.?(p, &s);
+     try std.testing.expectEqual(before_cancel + 1, h.binds);
+     try rec.once("cancel_prefill");
++    _ = try w.prefill_with_verify.?(p, &s, 0, &.{}, &verified);
++    try rec.once("prefill_with_verify");
+     _ = try w.first(p, &s, 0);
+     try rec.once("first");
+     _ = try w.queue(p, &s, feed, 0);
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 8397d2fad..466bb6d74 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -288,6 +288,16 @@ const valid = [_]Case{
+     .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = " 600000 ", .n = 600000 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_PREFILL_MANY", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_PREFILL_MANY", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "auto", .n = 0 },
++    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "AUTO", .n = 0 },
++    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "0", .n = 1 },
++    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "1", .n = 2 },
++    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "off", .n = 3 },
++    .{ .name = "TF_INKLING2_PIGGYBACK_DECODE", .raw = "on", .n = 4 },
++    .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .raw = "2048", .n = 2048 },
++    .{ .name = "TF_INKLING2_INTERACTIVE_CHUNK", .raw = "64", .n = 64 },
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {
+-- 
+2.43.0
+

@@ -1,0 +1,707 @@
+From 91522ea7c46f0b511794b7c1be5a85bfd8b491c3 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 20:23:23 +0500
+Subject: [PATCH 099/100] inkling2: pass_rows=4096 platform, sliced RoCE AR,
+ preexp_slab, combine_bf16_vec8 & K_CLASSES=6
+
+- Bump RoCE grid size classes to K_CLASSES=6 / max_blocks=32 (both roce_gather.cu and roce.zig,
+  comptime-asserted, <=16 KiB single-stripe decode path byte-identical) and remove __restrict__
+  on potentially aliasing in/out pointers in roce_gather.cu (RTG1-1).
+- Fold Gate-3 P2 RoCE fixes: RT2-4 modular seqBefore + doorbell wrap-slot collision guard across
+  0xFFFFFFFF -> 1 wrap, RT2-5 propagate error.ExchangeTimedOut on rank-0 and ring-relay mboxFlush
+  ACK timeout.
+- Enable pass_rows=4096 default on ModelOpt checkpoints (honoring TF_INKLING2_PROMPT_ROWS=2048|4096),
+  lift modelopt scratch/row cap to 4096, fix engine.zig partialSlots sliding floor so <=128K never
+  silently shrinks <4096 (+0 B at >=256K/1M), and slice RoCE allReduceBf16/allReduceF32ToBf16 in
+  <=18 MiB chunks with zero extra pinned RAM while keeping TF_ROCE=0 NCCL fallback intact (RTG1-3).
+- Wire global int4 preexp_slab to idle b.moe_modelopt_scratch gated by TF_INKLING2_PREEXP_SLAB
+  (default 1) with explicit byte-capacity guard (RTG1-5).
+- Enable want_moe_bf16 on ModelOpt prefill with direct BF16 stride (* 2) and add bit-exact
+  vectorized uint4 tf_ink2moe_combine_bf16_vec8 for prefill rows > 32 (rows <= 32 decode untouched).
+---
+ zig/kernels/cuda/inkling2/modelopt.cu  |  51 +++++++
+ zig/kernels/cuda/roce_gather.cu        |  10 +-
+ zig/src/cuda/roce.zig                  | 184 ++++++++++++++++++++++---
+ zig/src/cuda/tp_group.zig              |   4 +-
+ zig/src/families/inkling2/engine.zig   |  41 +++++-
+ zig/src/families/inkling2/forward.zig  |  23 +++-
+ zig/src/families/inkling2/modelopt.zig |  31 ++++-
+ zig/src/platform/environment.zig       |   3 +-
+ zig/src/platform/environment_test.zig  |   2 +
+ 9 files changed, 311 insertions(+), 38 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/modelopt.cu b/zig/kernels/cuda/inkling2/modelopt.cu
+index 89176b5e5..68a1d25cb 100644
+--- a/zig/kernels/cuda/inkling2/modelopt.cu
++++ b/zig/kernels/cuda/inkling2/modelopt.cu
+@@ -529,6 +529,57 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine_f32(const i
+     float* o, int rows, int hidden, int slots, int experts) {
+   ink2o::combine<true>(p, w, e, o, rows, hidden, slots, experts);
+ }
++// Vectorized uint4 (8 BF16s/thread) bit-exact ascending-expert combine for BF16 prefill outputs.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2moe_combine_bf16_vec8(
++    const int32_t* __restrict__ pick, const float* __restrict__ wts,
++    const __nv_bfloat16* __restrict__ ey, __nv_bfloat16* __restrict__ out,
++    int rows, int hidden, int slots, int experts) {
++  const int vec_h = hidden >> 3;
++  const int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= rows * vec_h) return;
++  const int r = i / vec_h;
++  const int hv = i - r * vec_h;
++  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++  uint32_t seen = 0u;
++  const int32_t* pk = pick + static_cast<size_t>(r) * slots;
++  const float* wt = wts + static_cast<size_t>(r) * slots;
++  for (int n = 0; n < slots; ++n) {
++    int best = -1;
++    int32_t id = 0;
++    for (int s = 0; s < slots; ++s) {
++      if (seen & (1u << s)) continue;
++      const int32_t ex = __ldg(pk + s);
++      if (ex < 0 || ex >= experts) continue;
++      if (best < 0 || ex < id) {
++        best = s;
++        id = ex;
++      }
++    }
++    if (best < 0) break;
++    seen |= (1u << best);
++    const size_t pair = static_cast<size_t>(r) * slots + best;
++    const float w = __ldg(wt + best);
++    const uint4 v = tf_common::ld_nc(
++        reinterpret_cast<const uint4*>(ey + pair * hidden + static_cast<size_t>(hv) * 8));
++    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[k]));
++      acc[2 * k] = __fadd_rn(acc[2 * k], __fmul_rn(w, f.x));
++      acc[2 * k + 1] = __fadd_rn(acc[2 * k + 1], __fmul_rn(w, f.y));
++    }
++  }
++  uint4 o;
++  const __nv_bfloat162 b0 = __floats2bfloat162_rn(acc[0], acc[1]);
++  const __nv_bfloat162 b1 = __floats2bfloat162_rn(acc[2], acc[3]);
++  const __nv_bfloat162 b2 = __floats2bfloat162_rn(acc[4], acc[5]);
++  const __nv_bfloat162 b3 = __floats2bfloat162_rn(acc[6], acc[7]);
++  o.x = *reinterpret_cast<const uint32_t*>(&b0);
++  o.y = *reinterpret_cast<const uint32_t*>(&b1);
++  o.z = *reinterpret_cast<const uint32_t*>(&b2);
++  o.w = *reinterpret_cast<const uint32_t*>(&b3);
++  *reinterpret_cast<uint4*>(out + static_cast<size_t>(r) * hidden + static_cast<size_t>(hv) * 8) = o;
++}
+ 
+ // --- Blackwell sm_121a fused NVFP4 & MXFP8 decode / verify kernels (Patch 0087 + Wave 2A) ----------------------------
+ namespace ink2o_fast {
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index 20d8fffad..b07d22537 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -9,8 +9,8 @@ constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 5, C_HCA = 6, C_PEER = 7;  // c
+ constexpr int FLAG_STRIDE = 128;
+ // Single-stripe fast path threshold: <= 16 KiB (1024 x 16B packs) uses stripe 0 only (must match roce_layout.zig).
+ constexpr int SINGLE_STRIPE_MAX_PACKS = 1024;
+-// counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
+-constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
++// counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class (1..32 CTAs)
++constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 6;
+ 
+ __device__ __forceinline__ uint32_t ld_relaxed_gpu(const uint32_t* p) {
+     uint32_t v;
+@@ -59,7 +59,7 @@ __device__ __forceinline__ uint32_t error_tag_u32(uint32_t seq) {
+ 
+ // in: this rank's shard (16-byte packs); out: every rank's in rank order; recv and flags: by peer number.
+ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+-    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+@@ -192,7 +192,7 @@ __device__ __forceinline__ uint4 reduce_bf16x8(uint4 self_v, int rank, int world
+ // One-round BF16 RoCE all-reduce: exchanges packs x 16B of BF16, sums in FP32 in rank order, rounds to BF16 into out.
+ // Safe when in == out. Bit-identical across ranks.
+ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+-    const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+@@ -259,7 +259,7 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+ // sums every rank's BF16 partial in FP32 in rank order, rounds to BF16 into out. `packs` is the BF16 16-byte pack count
+ // (8 elements per pack = 2 float4s in `in`). Safe when in == out. Bit-identical across ranks.
+ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+-    const float4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
++    const float4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index b819a4ea4..36e860fc6 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -29,8 +29,8 @@ const min_inline_data: u32 = 16; // minimum QP inline capacity required for 12B
+ const cq_drain_batch: u32 = 8; // lazy CQ drain cadence (also drains on backpressure watermark and idle)
+ const port_num: u8 = 1;
+ const threads = 512;
+-const max_blocks = 8; // the largest grid; smaller shards launch fewer (a power of two)
+-const classes = 4; // grid size classes 1, 2, 4, 8 (each its own arrival counters)
++const max_blocks = 32; // the largest grid; smaller shards launch fewer (a power of two)
++const classes = 6; // grid size classes 1, 2, 4, 8, 16, 32 (each its own arrival counters, matches roce_gather.cu K_CLASSES)
+ const idle_spins: u64 = 20_000_000; // doorbell polls before the proxy naps between them (a model's gaps are short)
+ const mbox_idle_spins: u64 = 2_000_000; // host mailbox spin iterations before napping
+ const mbox_flush_timeout_ns: u64 = 500 * std.time.ns_per_ms; // bounded wait for follower terminal ACKs on Kind.end
+@@ -38,12 +38,35 @@ const mbox_drain_timeout_ns: u64 = 2000 * std.time.ns_per_ms; // bounded wait fo
+ const spin_limit: u32 = 100_000_000; // the kernel's flag polls before it gives up and poisons the exchange
+ const probe_naps: u32 = 250_000; // 20 us naps a connect probe waits for every peer's token (about 5 s) before refusing
+ 
++comptime {
++    std.debug.assert((@as(usize, 1) << (classes - 1)) == max_blocks);
++    // counters buffer allocates 64 u32s: [epoch, poison, stage[0..classes], tail[0..classes]]
++    std.debug.assert(2 + 2 * classes <= 64);
++}
++
+ /// Advance a collective u32 sequence skipping 0 on wrap (1..0xFFFFFFFF -> 1); matches roce_gather.cu next_seq_u32.
+ fn nextSeq(prev: u32) u32 {
+     const n = prev +% 1;
+     return if (n == 0) 1 else n;
+ }
+ 
++/// Modular ordering on the non-zero u32 sequence ring (1..0xFFFFFFFF -> 1): true iff `a` precedes `b`.
++fn seqBefore(a: u32, b: u32) bool {
++    return @as(i32, @bitCast(a -% b)) < 0;
++}
++
++const GridClass = struct { grid: u32, klass: i32 };
++
++/// Choose the power-of-two grid size (1..max_blocks) and arrival-counter class (0..classes-1) for `bytes`.
++/// Payloads <= 16 KiB (<= 1024 packs) always map to grid=1, klass=0 (single-stripe decode path unchanged).
++fn gridFor(bytes: usize) GridClass {
++    const packs = bytes / 16;
++    const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
++    const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
++    const klass: i32 = @intCast(std.math.log2_int(u32, grid));
++    return .{ .grid = grid, .klass = klass };
++}
++
+ fn monotonicNs() u64 {
+     if (@import("builtin").os.tag == .windows) return 0;
+     var ts: platform.c.timespec = undefined;
+@@ -814,7 +837,7 @@ pub const Gather = struct {
+                         if (f2 == 0 or f2 == st.relay_done[stripe][slot]) continue;
+                         const f0 = @atomicLoad(u32, &fptr[0], .acquire);
+                         if (f0 != f2) continue;
+-                        if (!found or @as(i32, @bitCast(f2 -% best_seq)) < 0) {
++                        if (!found or seqBefore(f2, best_seq)) {
+                             found = true;
+                             best_seq = f2;
+                             best_slot = slot;
+@@ -887,12 +910,20 @@ pub const Gather = struct {
+             did_work = true;
+             var steps: u32 = 0;
+             var probe_s = g.last_seq;
+-            while (probe_s != seq and steps <= slots) {
++            var seen_slots: u4 = 0;
++            var slot_collision = false;
++            while (probe_s != seq and steps < slots) {
+                 probe_s = nextSeq(probe_s);
++                const bit: u4 = @as(u4, 1) << @as(u2, @truncate(probe_s & (slots - 1)));
++                if ((seen_slots & bit) != 0) {
++                    slot_collision = true;
++                    break;
++                }
++                seen_slots |= bit;
+                 steps += 1;
+             }
+-            if (probe_s != seq or steps > slots) {
+-                g.fail("the doorbell skipped sequences (last {d}, now {d})", .{ g.last_seq, seq });
++            if (probe_s != seq or slot_collision) {
++                g.fail("the doorbell skipped or wrapped onto an in-flight slot (last {d}, now {d})", .{ g.last_seq, seq });
+                 return error.ProxyFailed;
+             }
+             var s = g.last_seq;
+@@ -1030,8 +1061,12 @@ pub const Gather = struct {
+ 
+     /// Wait until all posted mailbox WRs have drained from CQs (propagating any CQ error) and, on teardown
+     /// (e.g. Kind.end), followers emit an immediate terminal ACK while rank 0 waits boundedly (<= 500 ms)
+-    /// for all followers' terminal ACKs before returning.
++    /// for all followers' terminal ACKs before returning; propagates error.ExchangeTimedOut on ACK timeout.
+     pub fn mboxFlush(g: *Gather) !void {
++        return g.mboxFlushWithTimeout(mbox_flush_timeout_ns);
++    }
++
++    fn mboxFlushWithTimeout(g: *Gather, ack_timeout_ns: u64) !void {
+         var spins: u64 = 0;
+         if (g.rank == 0) {
+             while (g.mbox_tx_done.load(.acquire) < g.mbox_next_tx) {
+@@ -1058,9 +1093,10 @@ pub const Gather = struct {
+                         nap.pause();
+                         ack_naps += 1;
+                         const elapsed = if (t0 != 0) monotonicNs() -| t0 else @as(u64, ack_naps) * 20_000;
+-                        if (elapsed >= mbox_flush_timeout_ns) {
+-                            std.log.warn("RoCE mboxFlush: timed out after 500 ms waiting for follower terminal ACKs (sent {d}, min_acked {d})", .{ g.mbox_next_tx, min_ack });
+-                            break;
++                        if (elapsed >= ack_timeout_ns) {
++                            g.fail("mboxFlush: timed out waiting for follower terminal ACKs (sent {d}, min_acked {d})", .{ g.mbox_next_tx, min_ack });
++                            g.mboxDrainCqs() catch {};
++                            return error.ExchangeTimedOut;
+                         }
+                     } else {
+                         std.atomic.spinLoopHint();
+@@ -1099,7 +1135,11 @@ pub const Gather = struct {
+                         nap.pause();
+                         rel_naps += 1;
+                         const elapsed = if (t0 != 0) monotonicNs() -| t0 else @as(u64, rel_naps) * 20_000;
+-                        if (elapsed >= mbox_flush_timeout_ns) break;
++                        if (elapsed >= ack_timeout_ns) {
++                            g.fail("mboxFlush: timed out waiting to relay far-rank terminal ACK (rx {d}, relayed {d})", .{ g.mbox_rx_seq, g.mbox_ack_relay_done.load(.acquire) });
++                            g.mboxDrainCqs() catch {};
++                            return error.ExchangeTimedOut;
++                        }
+                     } else {
+                         std.atomic.spinLoopHint();
+                     }
+@@ -1150,27 +1190,51 @@ pub const Gather = struct {
+         return bytes > 0 and bytes <= g.max_bytes and bytes % 16 == 0;
+     }
+ 
++    /// Largest 16-byte-aligned payload slice one RoCE all-reduce launch can carry (bounded by the agreed slot cap).
++    pub fn maxSliceBytes(g: *const Gather) usize {
++        return g.max_bytes & ~@as(usize, 15);
++    }
++
++    /// Whether one-round BF16 RoCE all-reduce (sliced into <= maxSliceBytes chunks when larger) handles ``bytes``.
++    pub fn fitsAllReduce(g: *const Gather, bytes: usize) bool {
++        return bytes > 0 and bytes % 16 == 0 and g.maxSliceBytes() > 0;
++    }
++
+     /// Every rank's ``bytes`` from ``send`` into ``recv`` in rank order (as ncclAllGather); misaligned is an error.
+     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+         return g.launchOp(g.f, stream, send, recv, bytes);
+     }
+ 
+     /// One-round BF16 all-reduce of ``bytes`` (16B-aligned) from ``in`` into ``out`` (may alias ``in``).
++    /// Payloads larger than maxSliceBytes() loop in deterministic <= maxSliceBytes() slices (zero extra pinned RAM).
+     pub fn allReduceBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bytes: usize) !void {
+-        return g.launchOp(g.f_ar_bf16, stream, in, out, bytes);
++        const chunk = g.maxSliceBytes();
++        if (bytes == 0 or bytes % 16 != 0 or chunk == 0) return error.Misaligned;
++        var off: usize = 0;
++        while (off < bytes) {
++            const step = @min(bytes - off, chunk);
++            try g.launchOp(g.f_ar_bf16, stream, in + off, out + off, step);
++            off += step;
++        }
+     }
+ 
+     /// One-round FP32->BF16 all-reduce: rounds ``2 * bf16_bytes`` of FP32 at ``in`` while staging, sums to BF16 at ``out``.
++    /// Payloads larger than maxSliceBytes() loop in deterministic <= maxSliceBytes() slices (zero extra pinned RAM).
+     pub fn allReduceF32ToBf16(g: *Gather, stream: abi.Stream, in: abi.DevicePtr, out: abi.DevicePtr, bf16_bytes: usize) !void {
+-        return g.launchOp(g.f_ar_f32_bf16, stream, in, out, bf16_bytes);
++        const chunk = g.maxSliceBytes();
++        if (bf16_bytes == 0 or bf16_bytes % 16 != 0 or chunk == 0) return error.Misaligned;
++        var off: usize = 0;
++        while (off < bf16_bytes) {
++            const step = @min(bf16_bytes - off, chunk);
++            try g.launchOp(g.f_ar_f32_bf16, stream, in + off * 2, out + off, step);
++            off += step;
++        }
+     }
+ 
+     fn launchOp(g: *Gather, func: Function, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+         if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
+         const packs = bytes / 16;
+-        const need = @max(1, std.math.divCeil(usize, packs, 2 * threads) catch unreachable);
+-        const grid: u32 = @intCast(@min(std.math.ceilPowerOfTwo(usize, need) catch max_blocks, max_blocks));
+-        const klass: i32 = @intCast(std.math.log2_int(u32, grid));
++        const gc = gridFor(bytes);
+         const base = g.region_dev;
+         var a: launch.Args = .{};
+         a.add(send);
+@@ -1183,11 +1247,11 @@ pub const Gather = struct {
+         a.add(base + g.layout.ctrl);
+         a.add(@as(i64, @intCast(g.layout.slot_bytes)));
+         a.add(g.counters.ptr);
+-        a.add(klass);
++        a.add(gc.klass);
+         a.add(spin_limit);
+         a.add(@as(i32, @intCast(g.plan.stripes)));
+         a.add(@as(i32, g.world));
+-        try launch.launch(func, .{ .grid = .{ .x = grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
++        try launch.launch(func, .{ .grid = .{ .x = gc.grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+         g.gathers += 1;
+     }
+ 
+@@ -1930,3 +1994,87 @@ test "RoCE openHca: rejects QPs with negotiated max_inline_data < 16 cleanly" {
+         try std.testing.expectEqual(good_inline, hca.max_inline);
+     }
+ }
++
++test "RoCE K_CLASSES=6 gridFor & sliced allReduce capacity preserve <= 16 KiB decode and scale to 32 CTAs" {
++    // <= 16 KiB decode path stays strictly grid=1, klass=0
++    for ([_]usize{ 16, 64, 9216, 16384 }) |b| {
++        const gc = gridFor(b);
++        try std.testing.expectEqual(@as(u32, 1), gc.grid);
++        try std.testing.expectEqual(@as(i32, 0), gc.klass);
++    }
++    try std.testing.expectEqual(GridClass{ .grid = 2, .klass = 1 }, gridFor(16384 + 16));
++    try std.testing.expectEqual(GridClass{ .grid = 4, .klass = 2 }, gridFor(4 * 16384));
++    try std.testing.expectEqual(GridClass{ .grid = 8, .klass = 3 }, gridFor(8 * 16384));
++    try std.testing.expectEqual(GridClass{ .grid = 16, .klass = 4 }, gridFor(16 * 16384));
++    try std.testing.expectEqual(GridClass{ .grid = 32, .klass = 5 }, gridFor(32 * 16384));
++    // 18 MiB (2048 x 4608 BF16) saturates 32 CTAs (klass=5 < classes=6)
++    const gc18 = gridFor(2048 * 4608 * 2);
++    try std.testing.expectEqual(@as(u32, 32), gc18.grid);
++    try std.testing.expectEqual(@as(i32, 5), gc18.klass);
++
++    var g: Gather = undefined;
++    g.max_bytes = 2048 * 4608 * 2; // 18 MiB
++    try std.testing.expect(g.fits(g.max_bytes));
++    try std.testing.expect(!g.fits(4096 * 4608 * 2)); // allGather stays capped at slot size
++    try std.testing.expect(g.fitsAllReduce(4096 * 4608 * 2)); // 36 MiB BF16 all-reduce slices cleanly
++    try std.testing.expect(g.fitsAllReduce(2049 * 4608 * 2)); // 2048 + 1 row tail slices cleanly
++    try std.testing.expect(!g.fitsAllReduce(0));
++    try std.testing.expect(!g.fitsAllReduce(24));
++    try std.testing.expectEqual(@as(usize, 2048 * 4608 * 2), g.maxSliceBytes());
++}
++
++test "RoCE RT2-4: 0xFFFFFFFF wrap ordering and doorbell wrap-slot collision fail closed" {
++    try std.testing.expect(seqBefore(0xFFFF_FFFF, 1));
++    try std.testing.expect(!seqBefore(1, 0xFFFF_FFFF));
++    try std.testing.expect(seqBefore(0xFFFF_FFFE, 0xFFFF_FFFF));
++    try std.testing.expect(seqBefore(0xFFFF_FFFE, 1));
++
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 16 << 10);
++    defer ring.deinit(gpa);
++
++    // 3-step batch across wrap: 0xFFFFFFFD -> {0xFFFFFFFE (slot 2), 0xFFFFFFFF (slot 3), 1 (slot 1)} has distinct slots -> OK
++    var st0: ProxyState = .{};
++    const g0 = &ring.gathers[0];
++    g0.last_seq = 0xFFFF_FFFD;
++    const c0 = g0.ctrl();
++    c0[layout.c_nbytes + 2] = 64;
++    c0[layout.c_nbytes + 3] = 64;
++    c0[layout.c_nbytes + 1] = 64;
++    @atomicStore(u32, &c0[layout.c_seq], 1, .release);
++    try std.testing.expect(try g0.proxyStep(&st0));
++    try std.testing.expectEqual(@as(u32, 1), g0.last_seq);
++
++    // 4-step batch across wrap: 0xFFFFFFFC -> {0xFFFFFFFD (slot 1), 0xFFFFFFFE (slot 2), 0xFFFFFFFF (slot 3), 1 (slot 1)} collides on slot 1 -> ProxyFailed
++    g0.last_seq = 0xFFFF_FFFC;
++    @atomicStore(u32, &c0[layout.c_seq], 1, .release);
++    try std.testing.expectError(error.ProxyFailed, g0.proxyStep(&st0));
++}
++
++test "RoCE RT2-5: mboxFlush propagates error.ExchangeTimedOut on rank 0 and ring ACK relay timeout" {
++    const gpa = std.testing.allocator;
++    var ring: FakeRing4 = undefined;
++    try ring.init(gpa, 16 << 10);
++    defer ring.deinit(gpa);
++
++    var threads_arr: [4]std.Thread = undefined;
++    for (0..4) |r| {
++        threads_arr[r] = try std.Thread.spawn(.{}, Gather.proxy, .{&ring.gathers[r]});
++    }
++    defer {
++        for (0..4) |r| ring.gathers[r].running.store(false, .release);
++        for (0..4) |r| threads_arr[r].join();
++    }
++
++    // Send 1 message from rank 0 without any follower calling mboxRecv/mboxFlush -> rank 0 ACK wait times out
++    var msg: [64]u8 = @splat(0x5a);
++    try ring.gathers[0].mboxSend(&msg);
++    try std.testing.expectError(error.ExchangeTimedOut, ring.gathers[0].mboxFlushWithTimeout(5 * std.time.ns_per_ms));
++
++    // Rank 3 (ring ACK relay, rg.cw == 0) receives msg 1 while far rank 2 never ACKs -> rank 3 relay ACK wait times out
++    var out: [layout.mbox_max_payload]u8 = undefined;
++    const got = try ring.gathers[3].mboxRecv(&out);
++    try std.testing.expectEqual(@as(usize, 64), got);
++    try std.testing.expectError(error.ExchangeTimedOut, ring.gathers[3].mboxFlushWithTimeout(5 * std.time.ns_per_ms));
++}
+diff --git a/zig/src/cuda/tp_group.zig b/zig/src/cuda/tp_group.zig
+index f3e4130eb..f6e93f8b4 100644
+--- a/zig/src/cuda/tp_group.zig
++++ b/zig/src/cuda/tp_group.zig
+@@ -117,9 +117,9 @@ pub const Group = struct {
+         return false;
+     }
+ 
+-    /// Whether one-round BF16 RoCE all-reduce of `bf16_bytes` is available on this group.
++    /// Whether one-round BF16 RoCE all-reduce of `bf16_bytes` is available on this group (sliced if > slot cap).
+     pub fn canRoceAllReduce(g: *const Group, bf16_bytes: usize) bool {
+-        if (g.fast) |f| return f.fits(bf16_bytes);
++        if (g.fast) |f| return f.fitsAllReduce(bf16_bytes);
+         return false;
+     }
+ 
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 9fd115f1c..09c85671b 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -150,7 +150,7 @@ pub const Engine = struct {
+             for (e.parts.items) |*b| b.free();
+             e.parts.deinit(gpa);
+         }
+-        const slots = @max(prompt_rows * heads * promptParts(&e.c, o.capacity), shared_rows * heads * fw.stride(&e.c, o.capacity - 1));
++        const slots = partialSlots(&e.c, e.pass_rows, heads, o.capacity);
+         const shared = try fw.partialsFor(d, &e.parts, gpa, slots);
+         e.bp = try fw.Buffers.init(gpa, d, &e.w, e.shape_p, shared);
+         errdefer e.bp.deinit();
+@@ -694,11 +694,29 @@ pub const Engine = struct {
+     }
+ };
+ 
+-/// TF_INKLING2_PROMPT_ROWS (2048 or 4096): unset, 4096 when the fast mcg kernels are on and every layer's EXL3
+-/// experts take the tiled prompt kernels (their grouped scratch then stays at 767 rows, patch 0013), else 2048.
++/// Shared attention partials capacity (slots): guarantees `pass_rows` sliding layers never fail `stripeRows`
++/// (even at context <= 128K where promptParts < 10) while keeping >= 256K / 1M identical (+0 B).
++fn partialSlots(c: *const cfg.Config, pass_rows: usize, heads: usize, capacity: usize) usize {
++    const kernels = @import("kernels.zig");
++    const sliding_slots = pass_rows * heads * kernels.slotsFor(kernels.Layer.sliding(c.window, 1), 1);
++    return @max(
++        @max(prompt_rows * heads * promptParts(c, capacity), sliding_slots),
++        shared_rows * heads * fw.stride(c, capacity - 1),
++    );
++}
++
++/// TF_INKLING2_PROMPT_ROWS (2048 or 4096): unset, 4096 on ModelOpt checkpoints or when the fast mcg kernels are on
++/// and every layer's EXL3 experts take the tiled prompt kernels (their grouped scratch then stays at 767 rows), else 2048.
+ fn passRows(w: *const weights.Weights) !usize {
+     const ex = @import("experts.zig");
+     const auto: usize = blk: {
++        if (w.is_modelopt) {
++            for (w.layers) |l| switch (l.experts) {
++                .modelopt => {},
++                .exl3 => break :blk prompt_rows,
++            };
++            break :blk wide_rows;
++        }
+         if (!try ex.fastFromEnv()) break :blk prompt_rows;
+         for (w.layers) |l| switch (l.experts) {
+             .exl3 => |x| if (!ex.promptable(x.layer, ex.prompt_from)) break :blk prompt_rows,
+@@ -832,3 +850,20 @@ test "engine: a 4,096-row pass's sliding ring holds the window behind its first
+     const d: fw.Shape = .{ .rows = shared_rows, .context = 262208, .heads = 24, .kv = 4, .ring_rows = wide_rows };
+     try std.testing.expect(d.sliding(&c).ring >= c.window + wide_rows);
+ }
++
++test "engine: partialSlots keeps pass_rows=4096 unshrunk across 64K, 128K, 137K, 256K, and 1M context" {
++    const c: cfg.Config = .{};
++    for ([_]usize{ 6, 12, 24 }) |heads| {
++        for ([_]usize{ 65536, 131072, 140288, 262144, 1048576 }) |cap| {
++            const slots = partialSlots(&c, wide_rows, heads, cap);
++            const sp = fw.stride(&c, cap - 1);
++            const stripe = fw.stripeRows(&c, wide_rows, heads, sp, slots);
++            try std.testing.expect(stripe != null); // must NEVER silently shrink pass_rows < 4096
++            // At >= 256K / 1M, stripes remain >= 256 rows so preexp_slab stays active!
++            if (stripe.? > 0) try std.testing.expect(stripe.? >= 256);
++        }
++        // Confirm +0 B overhead at 256K and 1M vs legacy prompt_rows * heads * promptParts
++        try std.testing.expectEqual(prompt_rows * heads * promptParts(&c, 262144), partialSlots(&c, wide_rows, heads, 262144));
++        try std.testing.expectEqual(prompt_rows * heads * promptParts(&c, 1048576), partialSlots(&c, wide_rows, heads, 1048576));
++    }
++}
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index b5b2606b7..1ae7f0391 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -704,6 +704,8 @@ pub const Buffers = struct {
+     exs: experts.Scratch = undefined,
+     exs_body_bytes: usize = 0,
+     moe_modelopt_scratch: u64 = 0,
++    moe_modelopt_scratch_bytes: usize = 0,
++    preexp_slab_on: bool = true,
+     expert_rows: usize = expert_rows, // the rows one experts call takes
+     logits: Buf, // fp32 [logit rows][padded vocab of the rank]: a call's head rows from row 0
+     pre: ?MixPlan = null, // TF_INKLING2_MIX_PRE (wide calls' buffers only)
+@@ -772,8 +774,15 @@ pub const Buffers = struct {
+                 b.exs = try experts.scratch(exs_base, ex.layer, er, c.topk, gr);
+                 b.exs_body_bytes = exs_total - (b.exs.body - exs_base);
+             },
+-            .modelopt => b.moe_modelopt_scratch = try A(&b, d, try modelopt.scratchBytes(@min(n, expert_rows), c.topk, h, w.share.inter.len())),
++            .modelopt => {
++                const er = @min(n, modelopt.max_prompt_rows);
++                b.expert_rows = er;
++                const mbytes = try modelopt.scratchBytes(er, c.topk, h, w.share.inter.len());
++                b.moe_modelopt_scratch = try A(&b, d, mbytes);
++                b.moe_modelopt_scratch_bytes = mbytes;
++            },
+         }
++        b.preexp_slab_on = try @import("sys").environment.read(bool, "TF_INKLING2_PREEXP_SLAB", true);
+         if (f_pre: {
+             const k = @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true) catch false;
+             break :f_pre k;
+@@ -1355,7 +1364,12 @@ pub const Forward = struct {
+                 try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+                 if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             }
+-            const preexp_slab: u64 = if (!f.decode and global and b.exs_body_bytes >= @as(usize, f.shape.kv) * lay_i.chunk * 256) b.exs.body else 0;
++            const preexp_need: usize = @as(usize, f.shape.kv) * lay_i.chunk * 256;
++            const preexp_slab: u64 = if (!f.decode and global) blk: {
++                if (b.exs_body_bytes >= preexp_need) break :blk b.exs.body;
++                if (b.preexp_slab_on and b.moe_modelopt_scratch != 0 and b.moe_modelopt_scratch_bytes >= preexp_need) break :blk b.moe_modelopt_scratch;
++                break :blk 0;
++            } else 0;
+             if (p.stripe == 0) {
+                 try kernels.attendWithSlab(&f.m.attn, s, rows, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, preexp_slab);
+             } else if (!global) {
+@@ -1425,7 +1439,7 @@ pub const Forward = struct {
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+             var pending: ?experts.Combine = null;
+             const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
+-            const want_moe_bf16 = !piped and f.canRoceAr(n) and b.expert_rows >= n and (l.experts == .exl3 or (l.experts == .modelopt and f.decode));
++            const want_moe_bf16 = !piped and f.canRoceAr(n) and b.expert_rows >= n and (l.experts == .exl3 or l.experts == .modelopt);
+             var moe_is_bf16 = false;
+             var r0: usize = 0;
+             while (r0 < n) : (r0 += b.expert_rows) {
+@@ -1444,6 +1458,9 @@ pub const Forward = struct {
+                         } else {
+                             try modelopt.runF32Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch);
+                         }
++                    } else if (want_moe_bf16) {
++                        try modelopt.run(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 2, b.moe_modelopt_scratch);
++                        moe_is_bf16 = true;
+                     } else try modelopt.runF32(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch),
+                 }
+             }
+diff --git a/zig/src/families/inkling2/modelopt.zig b/zig/src/families/inkling2/modelopt.zig
+index 72221c8c8..b6c9ce62c 100644
+--- a/zig/src/families/inkling2/modelopt.zig
++++ b/zig/src/families/inkling2/modelopt.zig
+@@ -6,6 +6,7 @@ const core = @import("core");
+ 
+ pub const Format = enum(i32) { nvfp4 = 0, mxfp8 = 1 };
+ pub const max_slots = 32;
++pub const max_prompt_rows = 4096;
+ const max_experts = 512;
+ 
+ pub const Projection = struct {
+@@ -47,6 +48,7 @@ pub const Kernels = struct {
+     act: cuda.Function,
+     combine: cuda.Function,
+     combine_f32: cuda.Function,
++    combine_bf16_vec8: cuda.Function,
+     // Blackwell sm_121a fused NVFP4 & MXFP8 decode / verify kernels (Patch 0087 + Wave 2A)
+     fast_sm121: bool = false,
+     w13_act_r1: cuda.Function,
+@@ -86,6 +88,7 @@ pub const Kernels = struct {
+             .act = try mod.function("tf_ink2moe_act"),
+             .combine = try mod.function("tf_ink2moe_combine"),
+             .combine_f32 = try mod.function("tf_ink2moe_combine_f32"),
++            .combine_bf16_vec8 = try mod.function("tf_ink2moe_combine_bf16_vec8"),
+             .fast_sm121 = sm >= 120,
+             .w13_act_r1 = try mod.function("tf_ink2moe_nvfp4_w13_act_r1"),
+             .w2_comb_r1 = try mod.function("tf_ink2moe_nvfp4_w2_comb_r1"),
+@@ -161,7 +164,7 @@ pub fn layout(base: u64, rows: usize, slots: usize, hidden: usize, intermediate:
+ 
+ /// Gate, up, activation and per-expert outputs, plus the ascending-expert group plan.
+ pub fn scratchBytes(rows: usize, slots: usize, hidden: usize, intermediate: usize) !usize {
+-    if (rows == 0 or rows > 2048 or slots == 0 or slots > max_slots) return error.BadExperts;
++    if (rows == 0 or rows > max_prompt_rows or slots == 0 or slots > max_slots) return error.BadExperts;
+     return layout(0, rows, slots, hidden, intermediate).bytes;
+ }
+ 
+@@ -235,7 +238,7 @@ pub fn runMaybeBf16Decode(k: *const Kernels, s: cuda.Stream, l: Layer, caps: exp
+ }
+ 
+ fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u64, x_stride: usize, pick: u64, weights: u64, rows: usize, slots: usize, out: u64, scratch: u64, out_f32: bool, decode: bool) !void {
+-    if (rows == 0 or rows > 2048 or slots == 0 or slots > max_slots or l.experts == 0 or l.experts > max_experts) return error.BadExperts;
++    if (rows == 0 or rows > max_prompt_rows or slots == 0 or slots > max_slots or l.experts == 0 or l.experts > max_experts) return error.BadExperts;
+     if (l.w13.n % 64 != 0 or l.w13.k % 32 != 0 or l.w2.n % 32 != 0 or l.w2.k % 32 != 0) return error.BadExperts;
+     if (l.w13.k != l.w2.n or l.w13.n / 2 != l.w2.k or x_stride < l.w13.k) return error.BadExperts;
+     const hidden: usize = l.w2.n;
+@@ -314,7 +317,7 @@ fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
+             try cuda.launch.launch(f_w2_grp, .{ .grid = .{ .x = @intCast((item_bound * hidden + 3) / 4), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a2);
+         }
+ 
+-        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32);
++        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+     }
+ 
+     const listed = rows >= 32 and !decode;
+@@ -333,7 +336,7 @@ fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
+         try actRun(k, s, b, pairs * intermediate, caps);
+         try tcQuant(tc, s, b.act, intermediate, pairs, intermediate, b.aq, b.as, b.ai);
+         try tcProjection(tc, s, b.aq, b.as, b.ai, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+-        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32);
++        return combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+     };
+ 
+     const fn_ = if (listed) k.prompt else k.decode;
+@@ -346,7 +349,7 @@ fn runWith(k: *const Kernels, s: cuda.Stream, l: Layer, caps: experts.Caps, x: u
+ 
+     try actRun(k, s, b, pairs * intermediate, caps);
+     try projection(s, fn_, listed, k.resident, b.act, intermediate, 0, weight(l.w2, l, 0, 1), b.items, b.item_count, b.members, b.down, 0, item_bound);
+-    try combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32);
++    try combineRun(k, s, pick, weights, b, out, rows, hidden, slots, l.experts, out_f32, decode);
+ }
+ 
+ fn actRun(k: *const Kernels, s: cuda.Stream, b: Layout, n: usize, caps: experts.Caps) !void {
+@@ -358,10 +361,15 @@ fn actRun(k: *const Kernels, s: cuda.Stream, b: Layout, n: usize, caps: experts.
+     try cuda.launch.launch(k.act, .{ .grid = .{ .x = @intCast((n + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &aa);
+ }
+ 
+-fn combineRun(k: *const Kernels, s: cuda.Stream, pick: u64, weights: u64, b: Layout, out: u64, rows: usize, hidden: usize, slots: usize, experts_n: u32, out_f32: bool) !void {
++fn combineRun(k: *const Kernels, s: cuda.Stream, pick: u64, weights: u64, b: Layout, out: u64, rows: usize, hidden: usize, slots: usize, experts_n: u32, out_f32: bool, decode: bool) !void {
+     var ca: cuda.Args = .{};
+     for ([_]u64{ pick, weights, b.down, out }) |v| ca.add(v);
+     for ([_]i32{ i32d(rows), i32d(hidden), i32d(slots), @intCast(experts_n) }) |v| ca.add(v);
++    if (!out_f32 and !decode and rows > 32 and hidden % 8 == 0 and b.down % 16 == 0 and out % 16 == 0) {
++        const vec_count = rows * (hidden / 8);
++        try cuda.launch.launch(k.combine_bf16_vec8, .{ .grid = .{ .x = @intCast((vec_count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
++        return;
++    }
+     const count = rows * hidden;
+     try cuda.launch.launch(if (out_f32) k.combine_f32 else k.combine, .{ .grid = .{ .x = @intCast((count + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &ca);
+ }
+@@ -657,3 +665,14 @@ const FragmentHostProbe = struct {
+ test "one token: m16n8k16 fragment pipeline matches independent BF16 dequantization" {
+     try FragmentHostProbe.check();
+ }
++
++test "modelopt: scratchBytes supports up to 4096 rows and rejects 0 or >4096" {
++    try std.testing.expectError(error.BadExperts, scratchBytes(0, 8, 4608, 576));
++    try std.testing.expectError(error.BadExperts, scratchBytes(max_prompt_rows + 1, 8, 4608, 576));
++    const b2048 = try scratchBytes(2048, 8, 4608, 576);
++    const b4096 = try scratchBytes(4096, 8, 4608, 576);
++    try std.testing.expect(b4096 > b2048);
++    // Must exceed global pre-expansion slab size even for TP1 (8 kv_heads * 16384 * 256 = 32 MiB)
++    try std.testing.expect(b4096 >= 8 * 16384 * 256);
++    try std.testing.expectEqual(@as(usize, 0), layout(0, 4096, 8, 4608, 576).down % 16);
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index b7644c602..76b5281cd 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -189,7 +189,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DENSE_Q4", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with TF_INKLING2_DENSE_FP8=1, lossy: quantize q, gate and o to asymmetric group-32 INT4 5.0 bpw while keeping k, v, r and head at Q8; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_HEAD_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: a BF16 checkpoint's head rows load as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and the bf16 copy is freed; the DSpark drafter keeps its own head; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 768 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels, fp32 sums in another order; unset or blank is 1)" },
+-    .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .inkling2, .kind = .u32, .forms = "2048 or 4096: the most rows one prompt pass takes (the prompt cache keeps states on a 2,048-row grid either way, and a pass stops at a mark the cache wants); unset or blank is 4096 when TF_INKLING2_EXL3_FAST=1 and every layer's EXL3 experts take the tiled prompt kernels, else 2048" },
++    .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .inkling2, .kind = .u32, .forms = "2048 or 4096: the most rows one prompt pass takes (the prompt cache keeps states on a 2,048-row grid either way, and a pass stops at a mark the cache wants); unset or blank is 4096 on ModelOpt checkpoints or when TF_INKLING2_EXL3_FAST=1 and every layer's EXL3 experts take the tiled prompt kernels, else 2048" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_128", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tiled EXL3 mcg prompt calls of 3,072 rows and more take 128-member items, each expert's weights decoded once per 128 of its rows, the same bits; 0: 64-member items, measured faster on GB10; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PREFILL_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: prompt experts quantize activations to NVFP4 and run sm_121a block-scaled FP4 mma; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_120+, lossy: EXL3 mcg prompt K4/K6 gate/up quantize shared rotated inputs to per-row UE8M0 E4M3 and run Blackwell m16n8k32 MXFP8 MMA; unset or blank is 0)" },
+@@ -228,6 +228,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_PREEXP_SLAB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: allow global int4 pre-expansion to borrow idle ModelOpt expert scratch when capacity-checked; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f32288f40..35e4a22a5 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -140,6 +140,8 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PREEXP_SLAB", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_PREEXP_SLAB", .raw = "1", .n = 1 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+-- 
+2.43.0
+

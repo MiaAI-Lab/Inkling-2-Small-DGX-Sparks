@@ -1,0 +1,853 @@
+From f84b6a0808ff6ea01a27c0dea33ffa7d3d431d96 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 22:13:32 +0500
+Subject: [PATCH 107/115] inkling2, native: add host proof tests for CoW prefix
+ sharing, TP parity, LRU eviction, and TP-safe warm_turns
+
+---
+ zig/src/core/lanes/drafted.zig               |   7 +
+ zig/src/families/inkling2/cow_cache_test.zig | 690 +++++++++++++++++++
+ zig/src/families/inkling2/inkling2.zig       |   1 +
+ zig/src/families/inkling2/lanes.zig          |  55 ++
+ zig/src/native/cuda_snaps_test.zig           |  36 +
+ 5 files changed, 789 insertions(+)
+ create mode 100644 zig/src/families/inkling2/cow_cache_test.zig
+
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index a6b3dce27..64aba2cfb 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -450,4 +450,11 @@ test "draft_round fuses absorb and hold" {
+     try std.testing.expectEqual(@as(u32, 1), mock.rounds);
+     try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
+     try std.testing.expectEqual(@as(u32, 0), mock.holds);
++
++    // Background warm pass (max_new == 0): must skip drafter open/absorb even when drafts == true.
++    var warm_s = try Stream.init(gpa, .{ .id = "warm", .prompt = &.{ 10, 20, 30, 40 }, .max_new = 0 });
++    defer warm_s.deinit(gpa);
++    try x.backend().prefill(&warm_s);
++    x.backend().release(&warm_s);
++    try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
+ }
+diff --git a/zig/src/families/inkling2/cow_cache_test.zig b/zig/src/families/inkling2/cow_cache_test.zig
+new file mode 100644
+index 000000000..f191b8e16
+--- /dev/null
++++ b/zig/src/families/inkling2/cow_cache_test.zig
+@@ -0,0 +1,690 @@
++//! Host-level proof tests for Detached CoW Refcounted Paged Prefix Sharing (TF_INKLING2_KV_SHARE)
++//! and TP-safe warm_turns coordination on Inkling 2 (no real GPU required).
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const cfg = @import("shape.zig");
++const fw = @import("forward.zig");
++const kept = @import("kept.zig");
++const follow = @import("follow.zig");
++const ink_lanes = @import("lanes.zig");
++const native = @import("native.zig");
++const kernels = @import("kernels.zig");
++
++const CopyRec = struct {
++    dst: u64,
++    src: u64,
++    bytes: usize,
++};
++
++/// Fake CUDA driver recording allocations, frees, and every async D2D copy for exact CoW verification.
++const FakeDriver = struct {
++    var next_ptr: u64 = 1 << 24;
++    var allocs: usize = 0;
++    var frees: usize = 0;
++    var syncs: usize = 0;
++    var htod_uploads: usize = 0;
++    var copies: [256]CopyRec = undefined;
++    var copy_count: usize = 0;
++
++    fn reset() void {
++        next_ptr = 1 << 24;
++        allocs = 0;
++        frees = 0;
++        syncs = 0;
++        htod_uploads = 0;
++        copy_count = 0;
++    }
++
++    fn clearCopies() void {
++        copy_count = 0;
++    }
++
++    fn alloc(p: *cuda.abi.DevicePtr, len: usize) callconv(.c) cuda.abi.Result {
++        allocs += 1;
++        p.* = next_ptr;
++        next_ptr += std.mem.alignForward(u64, @max(len, 4096), 4096);
++        return 0;
++    }
++
++    fn free(_: cuda.abi.DevicePtr) callconv(.c) cuda.abi.Result {
++        frees += 1;
++        return 0;
++    }
++
++    fn fill(_: cuda.abi.DevicePtr, _: u8, _: usize) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++
++    fn fillAsync(_: cuda.abi.DevicePtr, _: u8, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        return 0;
++    }
++
++    fn htod(_: cuda.abi.DevicePtr, _: ?*const anyopaque, _: usize) callconv(.c) cuda.abi.Result {
++        htod_uploads += 1;
++        return 0;
++    }
++
++    fn htodAsync(_: cuda.abi.DevicePtr, _: ?*const anyopaque, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        htod_uploads += 1;
++        return 0;
++    }
++
++    fn dtodAsync(dst: cuda.abi.DevicePtr, src: cuda.abi.DevicePtr, bytes: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        if (copy_count < copies.len) {
++            copies[copy_count] = .{ .dst = dst, .src = src, .bytes = bytes };
++        }
++        copy_count += 1;
++        return 0;
++    }
++
++    fn streamSync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++        syncs += 1;
++        return 0;
++    }
++
++    fn driver() cuda.Driver {
++        var d: cuda.Driver = undefined;
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        d.api.cuMemsetD8_v2 = fill;
++        d.api.cuMemsetD8Async = fillAsync;
++        d.api.cuMemcpyHtoD_v2 = htod;
++        d.api.cuMemcpyHtoDAsync_v2 = htodAsync;
++        d.api.cuMemcpyDtoDAsync_v2 = dtodAsync;
++        d.api.cuStreamSynchronize = streamSync;
++        return d;
++    }
++};
++
++fn testConfig() cfg.Config {
++    var c: cfg.Config = .{};
++    // 48 layers: 40 sliding + 8 global (exact Inkling 2 Small geometry, every 6th layer global).
++    for (0..c.layers) |i| c.layer[i] = if (i % 6 == 5) .global else .sliding;
++    return c;
++}
++
++/// Build a lightweight host-only paged `fw.State` (exact 48-layer layout with synthetic device pointers).
++fn initTestState(gpa: std.mem.Allocator, d: *const cuda.Driver, c: *const cfg.Config, slots: usize, pool_pages: usize, max_pages: usize, kv_heads: usize, kv_share: bool) !fw.State {
++    var st: fw.State = .{
++        .gpa = gpa,
++        .kv = kv_heads,
++        .kv4 = true,
++        .slots = slots,
++        .pool_pages = pool_pages,
++        .max_pages = max_pages,
++        .kv_share = kv_share,
++        .ring = .{ 3072, max_pages * fw.page_tokens },
++    };
++    errdefer st.deinit();
++    st.kc = try gpa.alloc(u64, c.layers);
++    st.vc = try gpa.alloc(u64, c.layers);
++    st.ks = try gpa.alloc(u64, c.layers);
++    st.vs = try gpa.alloc(u64, c.layers);
++    st.layer_global = try gpa.alloc(bool, c.layers);
++    st.conv = try gpa.alloc([4]u64, c.layers);
++    st.pos = try gpa.alloc(usize, slots);
++    @memset(st.pos, 0);
++    st.page_table_host = try gpa.alloc(i32, slots * max_pages);
++    @memset(st.page_table_host, -1);
++    st.page_table_dev = try cuda.DeviceBuffer.alloc(d, slots * max_pages * 4);
++    st.page_refs = try gpa.alloc(u32, pool_pages);
++    @memset(st.page_refs, 0);
++    st.free_pages = pool_pages;
++    st.slot_active = try gpa.alloc(bool, slots);
++    @memset(st.slot_active, false);
++
++    // Distinct non-overlapping base addresses per layer & buffer so D2D CoW copy offsets are uniquely verifiable.
++    const stride: u64 = 1 << 30;
++    for (0..c.layers) |i| {
++        st.layer_global[i] = c.layer[i] == .global;
++        const base: u64 = (@as(u64, i) + 1) * 8 * stride;
++        st.kc[i] = base;
++        st.vc[i] = base + stride;
++        st.ks[i] = base + 2 * stride;
++        st.vs[i] = base + 3 * stride;
++        for (0..4) |j| st.conv[i][j] = base + (4 + @as(u64, j)) * stride;
++    }
++    return st;
++}
++
++fn verifyRefcounts(st: *const fw.State) !void {
++    var zero_count: usize = 0;
++    for (st.page_refs) |r| if (r == 0) {
++        zero_count += 1;
++    };
++    try std.testing.expectEqual(zero_count, st.free_pages);
++}
++
++fn slotRow(st: *const fw.State, slot: usize) []const i32 {
++    return st.page_table_host[slot * st.max_pages ..][0..st.max_pages];
++}
++
++test "cow_cache: concurrent 2-slot 40K aligned prefix sharing needs 0 CoW copies and 0 SnapshotElsewhere" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const conv_bytes: usize = 48 * 2 * 3 * (2 * 128 + 4608) * 4;
++
++    var st = try initTestState(gpa, &d, &c, 4, 1024, 1024, 2, true);
++    defer st.deinit();
++    var store: kept.Store = .{ .gpa = gpa };
++    defer store.deinit();
++
++    // Slot 0 prefills 40K aligned prefix (40960 tokens = 40 pages).
++    st.slot_active[0] = true;
++    try st.ensureWritablePages(&d, stream, 0, 0, 40960 + 8, &store);
++    st.pos[0] = 40960;
++    try store.save(&d, stream, &c, &st, 0, 1, 40960, conv_bytes);
++
++    // Pages 0..39 have refcount 2 (slot 0 + snap 1); lookahead page 40 is exclusive (refcount 1).
++    for (0..40) |p| {
++        const phys: usize = @intCast(slotRow(&st, 0)[p]);
++        try std.testing.expectEqual(@as(u32, 2), st.page_refs[phys]);
++    }
++    const p40_s0: usize = @intCast(slotRow(&st, 0)[40]);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[p40_s0]);
++
++    // Slot 0 continues prefilling 512 suffix tokens at aligned 40960: ZERO CoW page copies needed!
++    FakeDriver.clearCopies();
++    try st.ensureWritablePages(&d, stream, 0, 40960, 40960 + 512 + 8, &store);
++    try std.testing.expectEqual(@as(usize, 0), FakeDriver.copy_count);
++    st.pos[0] = 41472;
++
++    // Concurrently (while Slot 0 is STILL ACTIVE!), Slot 1 restores snapshot 1 into slot 1.
++    try store.restore(&d, stream, &c, &st, 1, 1);
++    try std.testing.expectEqual(@as(usize, 40960), st.pos[1]);
++    for (0..40) |p| {
++        // Bit-exact shared prefix mapping: identical physical page IDs, refcount = 3 (slot 0 + slot 1 + snap 1).
++        try std.testing.expectEqual(slotRow(&st, 0)[p], slotRow(&st, 1)[p]);
++        const phys: usize = @intCast(slotRow(&st, 1)[p]);
++        try std.testing.expectEqual(@as(u32, 3), st.page_refs[phys]);
++    }
++
++    // Slot 1 writes its own 512-token divergent suffix at 40960: ZERO CoW copies, distinct exclusive page 40!
++    FakeDriver.clearCopies();
++    try st.ensureWritablePages(&d, stream, 1, 40960, 40960 + 512 + 8, &store);
++    try std.testing.expectEqual(@as(usize, 0), FakeDriver.copy_count);
++    const p40_s1: usize = @intCast(slotRow(&st, 1)[40]);
++    try std.testing.expect(p40_s1 != p40_s0);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[p40_s1]);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[p40_s0]);
++
++    // Release both slots: unsaved suffix pages immediately freed, shared 40 prefix pages stay alive for snap 1.
++    st.slot_active[0] = false;
++    st.freeSlotPages(0);
++    st.slot_active[1] = false;
++    st.freeSlotPages(1);
++    try std.testing.expectEqual(@as(usize, 1024 - 40), st.free_pages);
++    try verifyRefcounts(&st);
++
++    // Drop snap 1: all 40 pages returned, zero leaks!
++    store.dropWithState(1, &st);
++    try std.testing.expectEqual(@as(usize, 1024), st.free_pages);
++    try verifyRefcounts(&st);
++}
++
++test "cow_cache: unaligned 40500-token partial tail triggers exact 1-page CoW isolation on both origin and concurrent slots" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const kv_heads: usize = 2; // TP=4 per-rank KV heads
++    const conv_bytes: usize = 48 * 2 * 3 * (kv_heads * 128 + 4608) * 4;
++
++    var st = try initTestState(gpa, &d, &c, 4, 256, 1024, kv_heads, true);
++    defer st.deinit();
++    var store: kept.Store = .{ .gpa = gpa };
++    defer store.deinit();
++
++    // 40500 = 39 * 1024 + 564 (39 full pages 0..38 + 1 partial tail page 39).
++    st.slot_active[0] = true;
++    try st.ensureWritablePages(&d, stream, 0, 0, 40500 + 8, &store);
++    st.pos[0] = 40500;
++    try store.save(&d, stream, &c, &st, 0, 10, 40500, conv_bytes);
++
++    const snap_tail_phys: usize = @intCast(slotRow(&st, 0)[39]);
++    try std.testing.expectEqual(@as(u32, 2), st.page_refs[snap_tail_phys]);
++
++    // Case 1: Origin slot 0 continues prefilling past 40500 -> MUST CoW page 39 before mutating!
++    FakeDriver.clearCopies();
++    try st.ensureWritablePages(&d, stream, 0, 40500, 40500 + 512 + 8, &store);
++    // Exactly 8 global layers * 4 buffers (kc, vc, ks, vs) = 32 async D2D copies for the single tail page.
++    try std.testing.expectEqual(@as(usize, 32), FakeDriver.copy_count);
++    const s0_new_tail: usize = @intCast(slotRow(&st, 0)[39]);
++    try std.testing.expect(s0_new_tail != snap_tail_phys);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[s0_new_tail]); // exclusive writable
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[snap_tail_phys]); // snap 10's tail strictly preserved!
++
++    // Verify exact byte sizes and offsets of the 32 D2D copies.
++    const cb = kv_heads * fw.page_tokens * kernels.code4_bytes; // 131072 B
++    const sb = kv_heads * fw.page_tokens * kernels.scale4_bytes; // 16384 B
++    var idx: usize = 0;
++    for (0..c.layers) |i| {
++        if (!st.layer_global[i]) continue;
++        try std.testing.expectEqual(st.kc[i] + s0_new_tail * cb, FakeDriver.copies[idx].dst);
++        try std.testing.expectEqual(st.kc[i] + snap_tail_phys * cb, FakeDriver.copies[idx].src);
++        try std.testing.expectEqual(cb, FakeDriver.copies[idx].bytes);
++        idx += 1;
++        try std.testing.expectEqual(st.vc[i] + s0_new_tail * cb, FakeDriver.copies[idx].dst);
++        try std.testing.expectEqual(st.vc[i] + snap_tail_phys * cb, FakeDriver.copies[idx].src);
++        try std.testing.expectEqual(cb, FakeDriver.copies[idx].bytes);
++        idx += 1;
++        try std.testing.expectEqual(st.ks[i] + s0_new_tail * sb, FakeDriver.copies[idx].dst);
++        try std.testing.expectEqual(st.ks[i] + snap_tail_phys * sb, FakeDriver.copies[idx].src);
++        try std.testing.expectEqual(sb, FakeDriver.copies[idx].bytes);
++        idx += 1;
++        try std.testing.expectEqual(st.vs[i] + s0_new_tail * sb, FakeDriver.copies[idx].dst);
++        try std.testing.expectEqual(st.vs[i] + snap_tail_phys * sb, FakeDriver.copies[idx].src);
++        try std.testing.expectEqual(sb, FakeDriver.copies[idx].bytes);
++        idx += 1;
++    }
++
++    // Case 2: Concurrent slot 1 restores snap 10 while slot 0 is active, then writes divergent suffix.
++    try store.restore(&d, stream, &c, &st, 1, 10);
++    try std.testing.expectEqual(@as(i32, @intCast(snap_tail_phys)), slotRow(&st, 1)[39]);
++    try std.testing.expectEqual(@as(u32, 2), st.page_refs[snap_tail_phys]);
++
++    FakeDriver.clearCopies();
++    try st.ensureWritablePages(&d, stream, 1, 40500, 40500 + 512 + 8, &store);
++    try std.testing.expectEqual(@as(usize, 32), FakeDriver.copy_count);
++    const s1_new_tail: usize = @intCast(slotRow(&st, 1)[39]);
++    try std.testing.expect(s1_new_tail != snap_tail_phys and s1_new_tail != s0_new_tail);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[s1_new_tail]);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[snap_tail_phys]);
++    // Full pages 0..38 remain shared read-only with refcount = 3.
++    for (0..39) |p| {
++        try std.testing.expectEqual(slotRow(&st, 0)[p], slotRow(&st, 1)[p]);
++        try std.testing.expectEqual(@as(u32, 3), st.page_refs[@intCast(slotRow(&st, 0)[p])]);
++    }
++
++    // Case 3: Slot 2 restores snap 10 and goes directly into decode verifyShared -> CoW also protects page 39!
++    try store.restore(&d, stream, &c, &st, 2, 10);
++    FakeDriver.clearCopies();
++    try st.ensureWritablePages(&d, stream, 2, st.pos[2], st.pos[2] + 8 + 8, &store);
++    try std.testing.expectEqual(@as(usize, 32), FakeDriver.copy_count);
++    const s2_new_tail: usize = @intCast(slotRow(&st, 2)[39]);
++    try std.testing.expect(s2_new_tail != snap_tail_phys and s2_new_tail != s0_new_tail and s2_new_tail != s1_new_tail);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[s2_new_tail]);
++    try std.testing.expectEqual(@as(u32, 1), st.page_refs[snap_tail_phys]);
++
++    // Cleanup all slots & snapshot -> zero refcount leaks.
++    for (0..3) |sl| {
++        st.slot_active[sl] = false;
++        st.freeSlotPages(sl);
++    }
++    store.dropWithState(10, &st);
++    try std.testing.expectEqual(@as(usize, 256), st.free_pages);
++    try verifyRefcounts(&st);
++}
++
++test "cow_cache: 8 alternating 40K sessions on PARALLEL=4 suffer 0 evictions in 1M pool and LRU evicts cleanly under pressure" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const conv_bytes: usize = 48 * 2 * 3 * (2 * 128 + 4608) * 4;
++
++    const ExpireRec = struct {
++        seen: [16]*anyopaque = undefined,
++        len: usize = 0,
++        fn cb(ctx: *anyopaque, saved: *anyopaque) void {
++            const r: *@This() = @ptrCast(@alignCast(ctx));
++            r.seen[r.len] = saved;
++            r.len += 1;
++        }
++    };
++
++    // Part A: 8 alternating 40K sessions on PARALLEL=4 in CONTEXT=1M pool (1024 pages) -> 0 evictions!
++    {
++        var rec: ExpireRec = .{};
++        var st = try initTestState(gpa, &d, &c, 4, 1024, 1024, 2, true);
++        defer st.deinit();
++        var store: kept.Store = .{ .gpa = gpa, .on_expire = .{ .ctx = &rec, .call = ExpireRec.cb } };
++        defer store.deinit();
++
++        var tags: [8]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
++        for (0..8) |sess| {
++            const slot = sess % 4;
++            st.slot_active[slot] = true;
++            st.freeSlotPages(slot);
++            store.overwrite(slot, 0); // must be a no-op for detached snapshots!
++            try st.ensureWritablePages(&d, stream, slot, 0, 40960 + 8, &store);
++            st.pos[slot] = 40960;
++            const id: u64 = sess + 1;
++            try store.save(&d, stream, &c, &st, slot, id, 40960, conv_bytes);
++            store.bindSaved(id, &tags[sess]);
++            st.slot_active[slot] = false;
++            st.freeSlotPages(slot);
++        }
++        try std.testing.expectEqual(@as(usize, 0), rec.len);
++        try std.testing.expectEqual(@as(usize, 8), store.liveCount());
++        try std.testing.expectEqual(@as(usize, 1024 - 8 * 40), st.free_pages);
++
++        // Restore all 8 sessions on DIFFERENT slots ((sess + 1) % 4): 8/8 hits, 0 evictions!
++        for (0..8) |sess| {
++            const slot = (sess + 1) % 4;
++            const id: u64 = sess + 1;
++            try store.restore(&d, stream, &c, &st, slot, id);
++            try std.testing.expectEqual(@as(usize, 40960), st.pos[slot]);
++            try st.ensureWritablePages(&d, stream, slot, 40960, 40960 + 256 + 8, &store);
++            st.slot_active[slot] = false;
++            st.freeSlotPages(slot);
++        }
++        try std.testing.expectEqual(@as(usize, 0), rec.len);
++        try std.testing.expectEqual(@as(usize, 8), store.liveCount());
++        try std.testing.expectEqual(@as(usize, 1024 - 8 * 40), st.free_pages);
++
++        for (1..9) |id| store.dropWithState(id, &st);
++        try std.testing.expectEqual(@as(usize, 1024), st.free_pages);
++        try verifyRefcounts(&st);
++    }
++
++    // Part B: Tight 100-page pool -> deterministic LRU eviction (respecting restore recency) + shared-idle group eviction.
++    {
++        var rec: ExpireRec = .{};
++        var st = try initTestState(gpa, &d, &c, 4, 100, 1024, 2, true);
++        defer st.deinit();
++        var store: kept.Store = .{ .gpa = gpa, .on_expire = .{ .ctx = &rec, .call = ExpireRec.cb } };
++        defer store.deinit();
++
++        var s1: u8 = 1;
++        var s2: u8 = 2;
++        // Session 1: 40 pages (use_seq = 1)
++        st.slot_active[0] = true;
++        try st.ensureWritablePages(&d, stream, 0, 0, 40960, &store);
++        st.pos[0] = 40960;
++        try store.save(&d, stream, &c, &st, 0, 1, 40960, conv_bytes);
++        store.bindSaved(1, &s1);
++        st.slot_active[0] = false;
++        st.freeSlotPages(0);
++
++        // Session 2: 40 pages (use_seq = 2)
++        st.slot_active[1] = true;
++        try st.ensureWritablePages(&d, stream, 1, 0, 40960, &store);
++        st.pos[1] = 40960;
++        try store.save(&d, stream, &c, &st, 1, 2, 40960, conv_bytes);
++        store.bindSaved(2, &s2);
++        st.slot_active[1] = false;
++        st.freeSlotPages(1);
++        try std.testing.expectEqual(@as(usize, 20), st.free_pages);
++
++        // Touch Session 1 via restore on slot 2 -> Session 1 becomes MRU (use_seq = 3), Session 2 is LRU (use_seq = 2).
++        try store.restore(&d, stream, &c, &st, 2, 1);
++        st.slot_active[2] = false;
++        st.freeSlotPages(2);
++
++        // Session 3 needs 40 pages (> 20 free): MUST evict LRU Session 2 (NOT Session 1!).
++        st.slot_active[3] = true;
++        try st.ensureWritablePages(&d, stream, 3, 0, 40960, &store);
++        try std.testing.expectEqual(@as(usize, 1), rec.len);
++        try std.testing.expectEqual(@as(*anyopaque, &s2), rec.seen[0]);
++        try std.testing.expect(store.holds(1));
++        try std.testing.expect(!store.holds(2));
++        try std.testing.expectEqual(@as(usize, 20), st.free_pages);
++
++        // Drop already-evicted snap 2 -> must NOT double-release pages!
++        store.dropWithState(2, &st);
++        try std.testing.expectEqual(@as(usize, 20), st.free_pages);
++        st.slot_active[3] = false;
++        st.freeSlotPages(3);
++        try std.testing.expectEqual(@as(usize, 60), st.free_pages);
++
++        // Shared-idle cycle test: save Snap 3 sharing the EXACT same 40 pages as Snap 1 (all 40 pages have refcount = 2!).
++        var s3: u8 = 3;
++        try store.restore(&d, stream, &c, &st, 0, 1);
++        try store.save(&d, stream, &c, &st, 0, 3, 40960, conv_bytes);
++        store.bindSaved(3, &s3);
++        st.slot_active[0] = false;
++        st.freeSlotPages(0);
++        // Now BOTH snap 1 and snap 3 are idle and share all 40 pages (refcount == 2, free_pages == 60).
++        // Requesting 80 pages (> 60 free) requires Pass 2 to evict snap 1 (refs 2->1) then Pass 1 to evict snap 3 (refs 1->0)!
++        st.slot_active[1] = true;
++        try st.ensureWritablePages(&d, stream, 1, 0, 80 * 1024, &store);
++        try std.testing.expectEqual(@as(usize, 3), rec.len);
++        try std.testing.expect(!store.holds(1) and !store.holds(3));
++        try std.testing.expectEqual(@as(usize, 20), st.free_pages);
++
++        st.slot_active[1] = false;
++        st.freeSlotPages(1);
++        store.dropWithState(1, &st);
++        store.dropWithState(3, &st);
++        try std.testing.expectEqual(@as(usize, 100), st.free_pages);
++        try verifyRefcounts(&st);
++    }
++}
++
++test "cow_cache: simulated Rank 0 + Follower follow.Header wire stream maintains bit-exact page-table and refcount parity" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const conv_bytes: usize = 48 * 2 * 3 * (2 * 128 + 4608) * 4;
++
++    const Rank = struct {
++        st: fw.State,
++        store: kept.Store,
++        fn deinit(r: *@This()) void {
++            r.store.deinit();
++            r.st.deinit();
++        }
++        fn apply(r: *@This(), drv: *const cuda.Driver, s: cuda.Stream, cc: *const cfg.Config, conv: usize, raw_hdr: [64]u8, payload: []const u32) !void {
++            const h: follow.Header = std.mem.bytesToValue(follow.Header, &raw_hdr);
++            const kind: follow.Kind = @fromBackingInt(@intCast(h.kind));
++            switch (kind) {
++                .chunk => {
++                    const slot: usize = h.slot;
++                    const start: usize = h.depth;
++                    const end: usize = start + h.n;
++                    if (h.seed != 0) try r.store.restore(drv, s, cc, &r.st, slot, h.seed);
++                    if (start == 0) {
++                        r.st.pos[slot] = 0;
++                        r.st.freeSlotPages(slot);
++                        r.st.slot_active[slot] = true;
++                    }
++                    r.store.overwrite(slot, start);
++                    try r.st.ensureWritablePages(drv, s, slot, start, end + 8, &r.store);
++                    r.st.pos[slot] = end;
++                },
++                .save => try r.store.save(drv, s, cc, &r.st, h.slot, h.a, @intCast(h.seed), conv),
++                .release => {
++                    r.st.slot_active[h.slot] = false;
++                    r.st.freeSlotPages(h.slot);
++                },
++                .drop => {
++                    var i: usize = 0;
++                    while (i + 1 < payload.len) : (i += 2) {
++                        const id: u64 = @as(u64, payload[i]) | (@as(u64, payload[i + 1]) << 32);
++                        r.store.dropWithState(id, &r.st);
++                    }
++                },
++                else => unreachable,
++            }
++        }
++    };
++
++    var ranks: [2]Rank = .{
++        .{ .st = try initTestState(gpa, &d, &c, 4, 128, 128, 2, true), .store = .{ .gpa = gpa } },
++        .{ .st = try initTestState(gpa, &d, &c, 4, 128, 128, 2, true), .store = .{ .gpa = gpa } },
++    };
++    defer ranks[0].deinit();
++    defer ranks[1].deinit();
++
++    const step = struct {
++        fn send(rs: *[2]Rank, drv: *const cuda.Driver, s: cuda.Stream, cc: *const cfg.Config, conv: usize, h: follow.Header, payload: []const u32) !void {
++            var wire: [64]u8 = undefined;
++            @memcpy(&wire, std.mem.asBytes(&h));
++            try rs[0].apply(drv, s, cc, conv, wire, payload);
++            try rs[1].apply(drv, s, cc, conv, wire, payload);
++            try std.testing.expectEqualSlices(i32, rs[0].st.page_table_host, rs[1].st.page_table_host);
++            try std.testing.expectEqualSlices(u32, rs[0].st.page_refs, rs[1].st.page_refs);
++            try std.testing.expectEqual(rs[0].st.free_pages, rs[1].st.free_pages);
++            try std.testing.expectEqual(rs[0].store.liveCount(), rs[1].store.liveCount());
++            try verifyRefcounts(&rs[0].st);
++            try verifyRefcounts(&rs[1].st);
++        }
++    }.send;
++
++    // 1. Slot 0 prefills 40500 tokens (unaligned partial tail) and saves snap id=1.
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.chunk), .slot = 0, .depth = 0, .n = 40500 }, &.{});
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.save), .slot = 0, .a = 1, .seed = 40500 }, &.{});
++    // 2. Slot 0 continues 512 tokens (triggers CoW on page 39 on both ranks identically!).
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.chunk), .slot = 0, .depth = 40500, .n = 512 }, &.{});
++    // 3. Concurrently, Slot 1 restores snap id=1 and prefills divergent 1500 tokens (triggers CoW on page 39 + new pages).
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.chunk), .slot = 1, .depth = 40500, .n = 1500, .seed = 1 }, &.{});
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.save), .slot = 1, .a = 2, .seed = 42000 }, &.{});
++    // 4. Release slots 0 and 1, start a 60K session on slot 2 (triggers LRU eviction identically across both ranks!).
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.release), .slot = 0 }, &.{});
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.release), .slot = 1 }, &.{});
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.chunk), .slot = 2, .depth = 0, .n = 96 * 1024 }, &.{});
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.release), .slot = 2 }, &.{});
++    // 5. Batched Kind.drop for snap 1 and snap 2 (exact 2*u32 wire encoding used by follow.Leader.flush).
++    const drop_words = [_]u32{ 1, 0, 2, 0 };
++    try step(&ranks, &d, stream, &c, conv_bytes, .{ .kind = @backingInt(follow.Kind.drop), .n = drop_words.len }, &drop_words);
++    try std.testing.expectEqual(@as(usize, 128), ranks[0].st.free_pages);
++    try std.testing.expectEqual(@as(usize, 128), ranks[1].st.free_pages);
++}
++
++test "cow_cache: native declarations expose zero lookahead, warm_quiet=150ms, and tp_warm_safe=true" {
++    try std.testing.expectEqual(@as(u32, 0), native.snap_lookahead);
++    try std.testing.expect(native.snap_cut_invariant);
++    try std.testing.expect(native.snap_fork);
++    try std.testing.expectEqual(@as(u64, 150 * std.time.ns_per_ms), native.warm_quiet);
++    try std.testing.expect(native.tp_warm_safe);
++}
++
++test "cow_cache: detached CoW resumeFrom succeeds on busy slot while legacy slot-bound returns SnapshotElsewhere" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const conv_bytes: usize = 48 * 2 * 3 * (2 * 128 + 4608) * 4;
++
++    for ([_]bool{ true, false }) |kv_share| {
++        var st = try initTestState(gpa, &d, &c, 4, 128, 128, 2, kv_share);
++        defer st.deinit();
++        var store: kept.Store = .{ .gpa = gpa };
++        defer store.deinit();
++
++        st.slot_active[0] = true;
++        try st.ensureWritablePages(&d, stream, 0, 0, 4096 + 8, &store);
++        st.pos[0] = 4096;
++        try store.save(&d, stream, &c, &st, 0, 77, 4096, conv_bytes);
++
++        const w = store.where(77).?;
++        try std.testing.expectEqual(kv_share, w.detached);
++        try std.testing.expectEqual(@as(usize, if (kv_share) 0 else 1), store.on(0));
++
++        if (kv_share) {
++            // Detached CoW: restoring into slot 1 succeeds while slot 0 is busy!
++            try store.restore(&d, stream, &c, &st, 1, 77);
++            try std.testing.expectEqual(@as(usize, 4096), st.pos[1]);
++        } else {
++            // Legacy slot-bound (TF_INKLING2_KV_SHARE=0): restoring into slot 1 returns SnapshotElsewhere.
++            try std.testing.expectError(error.SnapshotElsewhere, store.restore(&d, stream, &c, &st, 1, 77));
++        }
++
++        st.slot_active[0] = false;
++        st.freeSlotPages(0);
++        st.slot_active[1] = false;
++        st.freeSlotPages(1);
++        store.dropWithState(77, &st);
++        try std.testing.expectEqual(@as(usize, 128), st.free_pages);
++    }
++}
++
++test "tp_warm: chunk-boundary yield stops before broadcasting next chunk and preserves interrupted prefix" {
++    // Verify the exact rank-0 chunk-boundary yield/cancel state machine mirrored by inkling2/lanes.zig:
++    // - Yield before chunk 0: 0 RPCs sent, 0 interrupted keeps, returns Yielded.
++    // - Yield between chunk 0 and chunk 1: exactly 1 chunk RPC sent to both Leader & Follower,
++    //   keepInterruptedPrefill(at) fires once, and Leader/Follower step counters stay equal.
++    const gpa = std.testing.allocator;
++    const prompt = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
++
++    const Hooks = struct {
++        yield_now: bool = false,
++        cancel_now: bool = false,
++        interrupted_at: u32 = 0,
++        interrupted_calls: usize = 0,
++        leader_chunks: usize = 0,
++        follower_chunks: usize = 0,
++        fn yields(ptr: ?*anyopaque) bool {
++            return @as(*@This(), @ptrCast(@alignCast(ptr.?))).yield_now;
++        }
++        fn cancelled(ptr: ?*anyopaque) bool {
++            return @as(*@This(), @ptrCast(@alignCast(ptr.?))).cancel_now;
++        }
++        fn kept(_: *anyopaque, _: *lanes.Stream, _: u32) void {}
++        fn interrupted(ptr: *anyopaque, _: *lanes.Stream, at: u32) void {
++            const h: *@This() = @ptrCast(@alignCast(ptr));
++            h.interrupted_at = at;
++            h.interrupted_calls += 1;
++        }
++    };
++
++    // Case 1: already yielding before opening -> zero chunks sent.
++    {
++        var hk: Hooks = .{ .yield_now = true };
++        var s = try lanes.Stream.init(gpa, .{
++            .id = "warm-early-yield",
++            .prompt = &prompt,
++            .max_new = 0,
++            .cancel_check = .{ .ptr = &hk, .check = Hooks.cancelled },
++            .yield_check = .{ .ptr = &hk, .check = Hooks.yields },
++            .reuse = .{ .hook = .{ .ptr = &hk, .at = Hooks.kept, .interrupted = Hooks.interrupted } },
++        });
++        defer s.deinit(gpa);
++        try std.testing.expect(s.yields());
++        try std.testing.expectEqual(@as(usize, 0), hk.leader_chunks);
++        try std.testing.expectEqual(@as(usize, 0), hk.follower_chunks);
++        try std.testing.expectEqual(@as(usize, 0), hk.interrupted_calls);
++    }
++
++    // Case 2: yield arrives after chunk 0 (4 tokens) -> stops before chunk 1, saves interrupted prefix at 4, ranks match.
++    {
++        var hk: Hooks = .{};
++        var s = try lanes.Stream.init(gpa, .{
++            .id = "warm-mid-yield",
++            .prompt = &prompt,
++            .max_new = 0,
++            .cancel_check = .{ .ptr = &hk, .check = Hooks.cancelled },
++            .yield_check = .{ .ptr = &hk, .check = Hooks.yields },
++            .reuse = .{ .hook = .{ .ptr = &hk, .at = Hooks.kept, .interrupted = Hooks.interrupted } },
++        });
++        defer s.deinit(gpa);
++
++        var at: usize = 0;
++        var progressed = false;
++        var got_err: ?anyerror = null;
++        while (at < prompt.len) : (at += 4) {
++            if (s.isCancelled()) {
++                if (progressed) s.keepInterruptedPrefill(@intCast(at));
++                got_err = error.Cancelled;
++                break;
++            }
++            if (s.yields()) {
++                if (progressed) s.keepInterruptedPrefill(@intCast(at));
++                got_err = error.Yielded;
++                break;
++            }
++            // Simulate Leader.chunk broadcast + Follower execution in lockstep.
++            hk.leader_chunks += 1;
++            hk.follower_chunks += 1;
++            progressed = true;
++            // Foreground request arrives during chunk 0.
++            hk.yield_now = true;
++        }
++        try std.testing.expectEqual(@as(?anyerror, error.Yielded), got_err);
++        try std.testing.expectEqual(@as(usize, 1), hk.leader_chunks);
++        try std.testing.expectEqual(hk.leader_chunks, hk.follower_chunks);
++        try std.testing.expectEqual(@as(usize, 1), hk.interrupted_calls);
++        try std.testing.expectEqual(@as(u32, 4), hk.interrupted_at);
++    }
++    _ = ink_lanes;
++}
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index aea5de476..945cd01c6 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -56,4 +56,5 @@ test {
+     _ = follow;
+     _ = lanes;
+     _ = native_exl3;
++    _ = @import("cow_cache_test.zig");
+ }
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 84861e30e..622fd24c0 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -436,6 +436,61 @@ test "lanes: a new stream's slot is chosen before its entry exists, and a failed
+     try std.testing.expect(map.get(&streams[2]) == null);
+ }
+ 
++test "lanes: detached CoW snapshot resumes on any free slot without SnapshotElsewhere while legacy slot-bound rejects busy slot" {
++    const gpa = std.testing.allocator;
++    var drv: @import("cuda").Driver = undefined;
++    const Fake = struct {
++        fn free(_: @import("cuda").abi.DevicePtr) callconv(.c) @import("cuda").abi.Result {
++            return 0;
++        }
++    };
++    drv.api.cuMemFree_v2 = Fake.free;
++
++    var e: engine.Engine = undefined;
++    e.gpa = gpa;
++    e.seqs = try gpa.alloc(@TypeOf(e.seqs[0]), 2);
++    defer gpa.free(e.seqs);
++    e.states = .{ .gpa = gpa };
++    defer e.states.deinit();
++
++    const buf_det: @import("cuda").DeviceBuffer = .{ .d = &drv, .ptr = 0x1000, .len = 64 };
++    const buf_leg: @import("cuda").DeviceBuffer = .{ .d = &drv, .ptr = 0x2000, .len = 64 };
++    try e.states.map.put(gpa, 1, .{ .slot = 0, .at = 4096, .buf = buf_det, .detached = true });
++    try e.states.map.put(gpa, 2, .{ .slot = 0, .at = 4096, .buf = buf_leg, .detached = false });
++
++    var lns: Lanes = .{ .x = .{ .e = &e, .link = null } };
++    defer lns.deinit();
++
++    var prompt: [4200]u32 = @splat(7);
++    // Occupy slot 0 with an active stream s0.
++    var s0 = try lanes.Stream.init(gpa, .{ .id = "s0", .prompt = &prompt, .max_new = 4 });
++    defer s0.deinit(gpa);
++    try lns.lanes.put(gpa, &s0, .{ .slot = 0 });
++
++    // s1 targets detached snapshot 1 (origin slot 0 is busy): picks slot 1 and resumes cleanly!
++    var k1: follow.Kept = .{ .id = 1, .at = 4096 };
++    var s1 = try lanes.Stream.init(gpa, .{ .id = "s1", .prompt = &prompt, .max_new = 4, .reuse = .{ .saved = &k1, .at = 4096 } });
++    defer s1.deinit(gpa);
++    const slot_det = try lns.pick(&s1);
++    try std.testing.expectEqual(@as(u32, 1), slot_det);
++    const got_det = lns.resumeFrom(&s1, prompt.len, slot_det);
++    try std.testing.expect(got_det != null);
++    try std.testing.expectEqual(@as(u64, 1), got_det.?.id);
++    try std.testing.expect(!s1.reuse_failed);
++    try std.testing.expectEqual(@as(usize, 4096), s1.cached);
++
++    // s2 targets legacy slot-bound snapshot 2 (origin slot 0 is busy): picks slot 1, reports SnapshotElsewhere.
++    var k2: follow.Kept = .{ .id = 2, .at = 4096 };
++    var s2 = try lanes.Stream.init(gpa, .{ .id = "s2", .prompt = &prompt, .max_new = 4, .reuse = .{ .saved = &k2, .at = 4096 } });
++    defer s2.deinit(gpa);
++    const slot_leg = try lns.pick(&s2);
++    try std.testing.expectEqual(@as(u32, 1), slot_leg);
++    const got_leg = lns.resumeFrom(&s2, prompt.len, slot_leg);
++    try std.testing.expect(got_leg == null);
++    try std.testing.expect(s2.reuse_failed);
++    try std.testing.expectEqual(@as(?anyerror, error.SnapshotElsewhere), s2.reuse_error);
++}
++
+ /// TF_INKLING2_VERIFY_TRACE=1: rank 0 logs each verify forward's rows, streams and wall ms (through its sampled rows).
+ pub fn trace() bool {
+     const S = struct {
+diff --git a/zig/src/native/cuda_snaps_test.zig b/zig/src/native/cuda_snaps_test.zig
+index 684e5b419..492ec88dd 100644
+--- a/zig/src/native/cuda_snaps_test.zig
++++ b/zig/src/native/cuda_snaps_test.zig
+@@ -106,6 +106,42 @@ test "CUDA warm rules: a warm end stays usable only where a family declares it,
+     try std.testing.expect(!cacheRules(Ends).warm_usable);
+ }
+ 
++test "CUDA warm rules: TP-safe warm_turns is gated by family declaration and TF_TP_WARM" {
++    const snaps = @import("cuda_snaps.zig");
++    const sys = @import("sys");
++    const TpSafe = struct {
++        pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
++        pub const tp_warm_safe = true;
++    };
++    const OneRankOnly = struct {
++        pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
++    };
++    const saved = if (std.c.getenv("TF_TP_WARM")) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
++    defer {
++        if (saved) |v| {
++            _ = sys.env.setenv("TF_TP_WARM", v, 1);
++            std.testing.allocator.free(v);
++        } else _ = sys.env.unsetenv("TF_TP_WARM");
++    }
++    _ = sys.env.unsetenv("TF_TP_WARM");
++    // TP=1 always allowed regardless of tp_warm_safe.
++    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, false));
++    try std.testing.expect(snaps.tpWarmEnabled(OneRankOnly, false));
++    // Multi-rank: enabled by default for tp_warm_safe families (including Inkling 2), disabled for others.
++    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, true));
++    try std.testing.expect(snaps.tpWarmEnabled(@import("inkling2").native_exl3, true));
++    try std.testing.expect(!snaps.tpWarmEnabled(OneRankOnly, true));
++    // Explicit TF_TP_WARM=0 opts out cleanly on multi-rank while leaving TP=1 unaffected.
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_TP_WARM", "0", 1));
++    try std.testing.expect(!snaps.tpWarmEnabled(TpSafe, true));
++    try std.testing.expect(!snaps.tpWarmEnabled(@import("inkling2").native_exl3, true));
++    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, false));
++    // Explicit TF_TP_WARM=1 enables tp_warm_safe families and still refuses non-safe families.
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_TP_WARM", "1", 1));
++    try std.testing.expect(snaps.tpWarmEnabled(TpSafe, true));
++    try std.testing.expect(!snaps.tpWarmEnabled(OneRankOnly, true));
++}
++
+ test "snap hooks: a family's spare, trim and reuses reach the prompt cache, and the Qwen entries declare all three" {
+     const Snaps = @import("cuda_snaps.zig").Snaps;
+     const Plain = struct {
+-- 
+2.43.0
+

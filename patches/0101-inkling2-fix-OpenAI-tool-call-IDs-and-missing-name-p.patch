@@ -1,0 +1,498 @@
+From 16be62a0fc537539de0d76040a5f57234cb140b8 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 19:59:05 +0500
+Subject: [PATCH 97/98] inkling2: fix OpenAI tool-call IDs and missing-name
+ prefix-cache invalidation (PR #5)
+
+- Layer 1 (server output IDs): gate openai_calls.numbered() strictly on
+  r.srv.text.native_inkling2 (preserving Kimi call_N semantics) so Inkling 2
+  returns deterministic per-request HMAC call_<24hex> IDs matching across
+  streaming, non-streaming, and replay. Replace hardcoded call_{d} in
+  inkling2_reply.zig and chat_inkling2.zig with ids.make(..., "call_", 24).
+- Layer 2 (unmodified HF checkpoints): add lazy zero-alloc
+  messages.resolveToolNames() invoked in prompt.zig when native_inkling2,
+  backfilling missing/empty role=="tool" names from the nearest preceding
+  assistant tool_call while preserving explicit message.name verbatim.
+- Layer 3 (template defense-in-depth + tests): update fixture templates to
+  assign the nearest preceding match over messages[:loop.index0] without
+  concatenation, and add multi-turn HMAC ID, resolveToolNames, and
+  4-turn golden-token prefix-stability tests on stock and fixed templates.
+---
+ .../inkling2/fixtures/chat_template.jinja     |   8 +-
+ .../fixtures/release_chat_template.jinja      |   8 +-
+ zig/src/server/chat_inkling2.zig              |   4 +-
+ zig/src/server/inkling2_chat_test.zig         | 185 +++++++++++++++++-
+ zig/src/server/inkling2_fake.zig              |   8 +-
+ zig/src/server/inkling2_reply.zig             |   2 +-
+ zig/src/server/messages.zig                   | 103 ++++++++++
+ zig/src/server/openai_calls.zig               |   3 +-
+ zig/src/server/prompt.zig                     |   7 +-
+ 9 files changed, 312 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/inkling2/fixtures/chat_template.jinja b/zig/src/families/inkling2/fixtures/chat_template.jinja
+index 85258f99e..2ab64cf4a 100644
+--- a/zig/src/families/inkling2/fixtures/chat_template.jinja
++++ b/zig/src/families/inkling2/fixtures/chat_template.jinja
+@@ -52,15 +52,19 @@
+         {%- if message.name is defined and message.name -%}
+             {%- set header.text = header.text ~ message.name -%}
+         {%- elif message.tool_call_id is defined and message.tool_call_id -%}
+-            {%- for prev in messages -%}
++            {%- set match = namespace(name="") -%}
++            {%- for prev in messages[:loop.index0] -%}
+                 {%- if prev.role == "assistant" and prev.tool_calls -%}
+                     {%- for tc in prev.tool_calls -%}
+                         {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
+-                            {%- set header.text = header.text ~ tc.function.name -%}
++                            {%- set match.name = tc.function.name -%}
+                         {%- endif -%}
+                     {%- endfor -%}
+                 {%- endif -%}
+             {%- endfor -%}
++            {%- if match.name -%}
++                {%- set header.text = header.text ~ match.name -%}
++            {%- endif -%}
+         {%- endif -%}
+     {%- elif message.role == "assistant" and message.name is defined and message.name -%}
+         {%- set header.text = header.text ~ message.name -%}
+diff --git a/zig/src/families/inkling2/fixtures/release_chat_template.jinja b/zig/src/families/inkling2/fixtures/release_chat_template.jinja
+index cae99e089..0c0dfb0b9 100644
+--- a/zig/src/families/inkling2/fixtures/release_chat_template.jinja
++++ b/zig/src/families/inkling2/fixtures/release_chat_template.jinja
+@@ -52,15 +52,19 @@
+         {%- if message.name is defined and message.name -%}
+             {%- set header.text = header.text ~ message.name -%}
+         {%- elif message.tool_call_id is defined and message.tool_call_id -%}
+-            {%- for prev in messages -%}
++            {%- set match = namespace(name="") -%}
++            {%- for prev in messages[:loop.index0] -%}
+                 {%- if prev.role == "assistant" and prev.tool_calls -%}
+                     {%- for tc in prev.tool_calls -%}
+                         {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
+-                            {%- set header.text = header.text ~ tc.function.name -%}
++                            {%- set match.name = tc.function.name -%}
+                         {%- endif -%}
+                     {%- endfor -%}
+                 {%- endif -%}
+             {%- endfor -%}
++            {%- if match.name -%}
++                {%- set header.text = header.text ~ match.name -%}
++            {%- endif -%}
+         {%- endif -%}
+     {%- elif message.role == "assistant" and message.name is defined and message.name -%}
+         {%- set header.text = header.text ~ message.name -%}
+diff --git a/zig/src/server/chat_inkling2.zig b/zig/src/server/chat_inkling2.zig
+index df6f3d32c..d9aed336d 100644
+--- a/zig/src/server/chat_inkling2.zig
++++ b/zig/src/server/chat_inkling2.zig
+@@ -167,8 +167,8 @@ fn bareCalls(g: anytype, result: *native_reply.Result) Allocator.Error!void {
+         return;
+     };
+     if (cut_calls == null) result.content = try policy.parsedContent(g.a, parsed.content);
+-    // numbered as the native calls are, so the whole reply and its stream give the same ids
+-    for (found, 0..) |call, i| if (call == .object) try call.object.put(g.a, "id", .{ .string = try std.fmt.allocPrint(g.a, "call_{d}", .{i}) });
++    // unique per-call ids for internal callers; openai_calls.attach replaces them with deterministic HMAC ids
++    for (found) |call| if (call == .object) try call.object.put(g.a, "id", .{ .string = try @import("ids.zig").make(g.a, "call_", 24) });
+     result.calls = found;
+ }
+ 
+diff --git a/zig/src/server/inkling2_chat_test.zig b/zig/src/server/inkling2_chat_test.zig
+index 80a5636b5..8bdb09ae7 100644
+--- a/zig/src/server/inkling2_chat_test.zig
++++ b/zig/src/server/inkling2_chat_test.zig
+@@ -208,7 +208,8 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
+     const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
+     defer hf.deinit();
+     var script: Script = .{ .a = a, .reply = reply, .stride = stride, .lane = lane };
+-    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
++    var tool_key = @import("ids.zig").Key.of(@import("ids.zig").test_key_text);
++    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false, .tool_id_key = &tool_key }, null);
+     defer srv.deinit();
+     var grammars: Grammars = .{};
+     var tool_grammars: Grammars = .{};
+@@ -336,7 +337,9 @@ test "Inkling 2 reply: repeated blocks and a native JSON tool call agree whole a
+     const got = try probe(arena.allocator(), raw, tools);
+     try t.expectEqualStrings("Check ", got.reasoning);
+     try t.expectEqualStrings("Before After", got.content);
+-    try t.expectEqualStrings("call_0", got.ids);
++    try t.expect(std.mem.startsWith(u8, got.ids, "call_"));
++    try t.expectEqual(@as(usize, 5 + 24), got.ids.len);
++    for (got.ids[5..]) |ch| try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
+     try t.expectEqualStrings("lookup", got.names);
+     try t.expectEqualStrings("{\"q\":\"x\",\"nested\":{\"ok\":true}}", got.arguments);
+ }
+@@ -554,3 +557,181 @@ test "Inkling 2 reply: KS50 7, a stop of ten two-byte characters ends the reply
+     try t.expectEqualStrings("stop", got.finish);
+     try t.expectEqual(@as(i64, 23), got.usage.completion);
+ }
++
++fn expectCallIdHex(id: []const u8) !void {
++    try t.expect(std.mem.startsWith(u8, id, "call_"));
++    try t.expectEqual(@as(usize, 5 + 24), id.len);
++    for (id[5..]) |ch| try t.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
++}
++
++test "Inkling 2 reply: PR #5 multi-turn tool calls emit unique deterministic HMAC ids across whole, stream, and replay" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools_extra = ",\"tools\":[" ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":{\"type\":\"object\"}}}," ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}}]";
++    const turn1_raw = "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"cmd\":\"ls\"}}<|end_message|><|content_model_end_sampling|>";
++    const turn1_tokens = try encodeReply(a, turn1_raw);
++    const turn1_req = "\"messages\":[{\"role\":\"user\",\"content\":\"list files\"}]";
++    const t1_whole = try run(a, "release", turn1_tokens, tools_extra, false, 1, turn1_req, true);
++    const t1_replay = try run(a, "release", turn1_tokens, tools_extra, false, 1, turn1_req, true);
++    try expectCallIdHex(t1_whole.ids);
++    try t.expectEqualStrings(t1_whole.ids, t1_replay.ids);
++    for ([_]usize{ 1, 2, 256 }) |stride| {
++        const s = try run(a, "release", turn1_tokens, tools_extra, true, stride, turn1_req, true);
++        try t.expectEqualStrings(t1_whole.ids, s.ids);
++    }
++    // Verify HMAC matches ids.Calls(choice=0, index=0).
++    const key = @import("ids.zig").Key.of(@import("ids.zig").test_key_text);
++    const t1_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":false{s}}}", .{ turn1_req, tools_extra });
++    var t1_calls: @import("ids.zig").Calls = .{ .key = &key, .body = (try json.parseText(a, t1_body)).ok };
++    try t.expectEqualStrings(try t1_calls.id(a, 0, 0), t1_whole.ids);
++
++    // Turn 2 with Turn 1 history + parallel 2-call response: both ids distinct from each other and from Turn 1.
++    const turn2_raw = "<|message_model|>shell<|content_invoke_tool_json|>{\"name\":\"shell\",\"args\":{\"cmd\":\"pwd\"}}<|end_message|>" ++
++        "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"a.zig\"}}<|end_message|><|content_model_end_sampling|>";
++    const turn2_tokens = try encodeReply(a, turn2_raw);
++    const turn2_req = try std.fmt.allocPrint(a,
++        \\"messages":[{{"role":"user","content":"list files"}},
++        \\{{"role":"assistant","content":"","tool_calls":[{{"id":"{s}","type":"function","function":{{"name":"shell","arguments":"{{\"cmd\":\"ls\"}}"}}}}]}},
++        \\{{"role":"tool","tool_call_id":"{s}","content":"a.zig"}}]
++    , .{ t1_whole.ids, t1_whole.ids });
++    const t2_whole = try run(a, "release", turn2_tokens, tools_extra, false, 1, turn2_req, true);
++    try t.expectEqual(@as(usize, (5 + 24) * 2), t2_whole.ids.len);
++    const id0 = t2_whole.ids[0..29];
++    const id1 = t2_whole.ids[29..58];
++    try expectCallIdHex(id0);
++    try expectCallIdHex(id1);
++    try t.expect(!std.mem.eql(u8, id0, id1));
++    try t.expect(!std.mem.eql(u8, id0, t1_whole.ids));
++    try t.expect(!std.mem.eql(u8, id1, t1_whole.ids));
++    for ([_]usize{ 1, 2, 256 }) |stride| {
++        const s = try run(a, "release", turn2_tokens, tools_extra, true, stride, turn2_req, true);
++        try t.expectEqualStrings(t2_whole.ids, s.ids);
++    }
++    const t2_body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":256,{s},\"stream\":false{s}}}", .{ turn2_req, tools_extra });
++    var t2_calls: @import("ids.zig").Calls = .{ .key = &key, .body = (try json.parseText(a, t2_body)).ok };
++    try t.expectEqualStrings(try t2_calls.id(a, 0, 0), id0);
++    try t.expectEqualStrings(try t2_calls.id(a, 0, 1), id1);
++}
++
++test "Inkling 2 reply: PR #5 golden-token parity and 4-turn prefix stability without tool name on stock and fixed templates" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const prompt_mod = @import("prompt.zig");
++    const errors = @import("errors.zig");
++
++    // Build two fixtures: (0) updated release_chat_template.jinja, (1) unmodified stock HF full-scan concat template.
++    const fixed_block =
++        \\        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
++        \\            {%- set match = namespace(name="") -%}
++        \\            {%- for prev in messages[:loop.index0] -%}
++        \\                {%- if prev.role == "assistant" and prev.tool_calls -%}
++        \\                    {%- for tc in prev.tool_calls -%}
++        \\                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
++        \\                            {%- set match.name = tc.function.name -%}
++        \\                        {%- endif -%}
++        \\                    {%- endfor -%}
++        \\                {%- endif -%}
++        \\            {%- endfor -%}
++        \\            {%- if match.name -%}
++        \\                {%- set header.text = header.text ~ match.name -%}
++        \\            {%- endif -%}
++        \\        {%- endif -%}
++    ;
++    const stock_block =
++        \\        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
++        \\            {%- for prev in messages -%}
++        \\                {%- if prev.role == "assistant" and prev.tool_calls -%}
++        \\                    {%- for tc in prev.tool_calls -%}
++        \\                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
++        \\                            {%- set header.text = header.text ~ tc.function.name -%}
++        \\                        {%- endif -%}
++        \\                    {%- endfor -%}
++        \\                {%- endif -%}
++        \\            {%- endfor -%}
++        \\        {%- endif -%}
++    ;
++
++    const tools_json =
++        \\[{"type":"function","function":{"name":"shell","parameters":{"type":"object"}}},
++        \\ {"type":"function","function":{"name":"read","parameters":{"type":"object"}}},
++        \\ {"type":"function","function":{"name":"edit","parameters":{"type":"object"}}},
++        \\ {"type":"function","function":{"name":"grep","parameters":{"type":"object"}}}]
++    ;
++    const tools = (try json.parseText(a, tools_json)).ok.array;
++
++    const explicit_4 = (try json.parseText(a,
++        \\[{"role":"user","content":"fix bug"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","name":"shell","content":"out1"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","name":"read","content":"out2"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"edit","arguments":"{\"p\":\"a\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","name":"edit","content":"out3"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"grep","arguments":"{\"q\":\"x\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","name":"grep","content":"out4"}]
++    )).ok;
++    const no_name_4 = (try json.parseText(a,
++        \\[{"role":"user","content":"fix bug"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","content":"out1"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","content":"out2"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"edit","arguments":"{\"p\":\"a\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","content":"out3"},
++        \\ {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"grep","arguments":"{\"q\":\"x\"}"}}]},
++        \\ {"role":"tool","tool_call_id":"call_0","content":"out4"}]
++    )).ok;
++
++    var golden_explicit_bytes: [2][]const u8 = undefined;
++    var golden_explicit_ids: [2][]const u32 = undefined;
++
++    for ([_]bool{ false, true }, 0..) |use_stock_template, mode_idx| {
++        var fx = try Fixture.init(a, "release");
++        defer fx.deinit();
++        if (use_stock_template) {
++            const cur = try fx.tmp.dir.readFileAlloc(t.io, "chat_template.jinja", a, .limited(1 << 20));
++            const at = std.mem.indexOf(u8, cur, fixed_block) orelse return error.TestUnexpectedResult;
++            const stock = try std.mem.concat(a, u8, &.{ cur[0..at], stock_block, cur[at + fixed_block.len ..] });
++            try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "chat_template.jinja", .data = stock });
++        }
++        var problem: []const u8 = "";
++        const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
++        defer hf.deinit();
++        try t.expect(hf.native_inkling2);
++        var script: Script = .{ .a = a, .reply = &.{}, .stride = 1 };
++        const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
++        defer srv.deinit();
++
++        var cx: errors.Cx = .{ .a = a };
++        golden_explicit_ids[mode_idx] = try prompt_mod.renderStarts(srv, &cx, explicit_4, tools, false, null, false, false, null);
++        golden_explicit_bytes[mode_idx] = try srv.text.decode(a, golden_explicit_ids[mode_idx]);
++
++        // Render Turns 1..4 without `name` (legacy duplicate call_0) and assert strict token & byte prefix invariance.
++        var turn_ids: [4][]const u32 = undefined;
++        var turn_bytes: [4][]const u8 = undefined;
++        const turn_lens = [_]usize{ 3, 5, 7, 9 };
++        for (turn_lens, 0..) |n_msgs, turn| {
++            const slice_val: json.Value = .{ .array = no_name_4.array[0..n_msgs] };
++            var tcx: errors.Cx = .{ .a = a };
++            turn_ids[turn] = try prompt_mod.renderStarts(srv, &tcx, slice_val, tools, false, null, false, false, null);
++            turn_bytes[turn] = try srv.text.decode(a, turn_ids[turn]);
++            if (turn > 0) {
++                try t.expect(turn_ids[turn].len > turn_ids[turn - 1].len);
++                try t.expectEqualSlices(u32, turn_ids[turn - 1], turn_ids[turn][0..turn_ids[turn - 1].len]);
++                try t.expect(std.mem.startsWith(u8, turn_bytes[turn], turn_bytes[turn - 1]));
++            }
++        }
++        // Turn 4 without `name` must be byte-identical & token-identical to explicit-`name` golden!
++        try t.expectEqualSlices(u32, golden_explicit_ids[mode_idx], turn_ids[3]);
++        try t.expectEqualStrings(golden_explicit_bytes[mode_idx], turn_bytes[3]);
++        try t.expect(std.mem.indexOf(u8, turn_bytes[3], "<|message_tool|>shell<|content_text|>out1") != null);
++        try t.expect(std.mem.indexOf(u8, turn_bytes[3], "<|message_tool|>shellread") == null);
++    }
++    // Explicit-`name` prompt on updated template is byte-identical & token-identical to stock template.
++    try t.expectEqualSlices(u32, golden_explicit_ids[0], golden_explicit_ids[1]);
++    try t.expectEqualStrings(golden_explicit_bytes[0], golden_explicit_bytes[1]);
++}
+diff --git a/zig/src/server/inkling2_fake.zig b/zig/src/server/inkling2_fake.zig
+index 50fc29a65..077e966df 100644
+--- a/zig/src/server/inkling2_fake.zig
++++ b/zig/src/server/inkling2_fake.zig
+@@ -143,9 +143,11 @@ pub fn expectCall(calls: ?[]Value, index: usize, name: []const u8, arguments: []
+     const all = calls.?;
+     try std.testing.expect(all.len > index);
+     const call = all[index];
+-    var id_buffer: [32]u8 = undefined;
+-    const id = try std.fmt.bufPrint(&id_buffer, "call_{d}", .{index});
+-    try std.testing.expectEqualStrings(id, call.get("id").?.string);
++    const id = call.get("id").?.string;
++    try std.testing.expect(std.mem.startsWith(u8, id, "call_"));
++    try std.testing.expectEqual(@as(usize, 5 + 24), id.len);
++    for (id[5..]) |ch| try std.testing.expect((ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f'));
++    for (all[0..index]) |prev| try std.testing.expect(!std.mem.eql(u8, prev.get("id").?.string, id));
+     try std.testing.expectEqualStrings("function", call.get("type").?.string);
+     const function = call.get("function").?;
+     try std.testing.expectEqualStrings(name, function.get("name").?.string);
+diff --git a/zig/src/server/inkling2_reply.zig b/zig/src/server/inkling2_reply.zig
+index 7d3083151..ddca8ddf2 100644
+--- a/zig/src/server/inkling2_reply.zig
++++ b/zig/src/server/inkling2_reply.zig
+@@ -169,7 +169,7 @@ fn finishTool(a: Allocator, payload: []const u8, tools: []const Value, calls: *s
+     try function.put(a, "name", .{ .string = name });
+     try function.put(a, "arguments", .{ .string = try json.stringify(a, arguments, .{ .ascii = false, .compact = true }) });
+     const call = try json.newObject(a);
+-    try call.put(a, "id", .{ .string = try std.fmt.allocPrint(a, "call_{d}", .{calls.items.len}) });
++    try call.put(a, "id", .{ .string = try @import("ids.zig").make(a, "call_", 24) });
+     try call.put(a, "type", .{ .string = "function" });
+     try call.put(a, "function", .{ .object = function });
+     try calls.append(a, .{ .object = call });
+diff --git a/zig/src/server/messages.zig b/zig/src/server/messages.zig
+index eb85ffd23..68388afe7 100644
+--- a/zig/src/server/messages.zig
++++ b/zig/src/server/messages.zig
+@@ -293,6 +293,57 @@ pub fn toolArguments(cx: *Cx, messages: Value) errors.Refused!Value {
+     return .{ .array = out };
+ }
+ 
++/// Backfill missing/empty `name` on `role == "tool"` messages from the nearest preceding assistant `tool_calls`
++/// entry matching `tool_call_id`. Zero-allocation when every tool message already has a non-empty `name`; explicit
++/// non-empty `message.name` is preserved verbatim.
++pub fn resolveToolNames(cx: *Cx, messages: Value) errors.Refused!Value {
++    if (messages != .array or messages.array.len == 0) return messages;
++    const msgs = messages.array;
++    var out: ?[]Value = null;
++    for (msgs, 0..) |msg, i| {
++        if (msg != .object) continue;
++        const role = msg.strField("role") orelse continue;
++        if (!std.mem.eql(u8, role, "tool")) continue;
++        if (msg.strField("name")) |existing| if (existing.len > 0) continue;
++        const tid = msg.strField("tool_call_id") orelse continue;
++        if (tid.len == 0) continue;
++        const resolved = findPrecedingToolName(msgs[0..i], tid) orelse continue;
++        if (out == null) {
++            const copy = try cx.a.alloc(Value, msgs.len);
++            @memcpy(copy, msgs);
++            out = copy;
++        }
++        out.?[i] = .{ .object = try withField(cx, msg.object, "name", .{ .string = resolved }) };
++    }
++    return if (out) |arr| .{ .array = arr } else messages;
++}
++
++fn findPrecedingToolName(preceding: []const Value, tid: []const u8) ?[]const u8 {
++    var j = preceding.len;
++    while (j > 0) {
++        j -= 1;
++        const prev = preceding[j];
++        if (prev != .object) continue;
++        const role = prev.strField("role") orelse continue;
++        if (!std.mem.eql(u8, role, "assistant")) continue;
++        const calls = prev.get("tool_calls") orelse continue;
++        if (calls != .array) continue;
++        var k = calls.array.len;
++        while (k > 0) {
++            k -= 1;
++            const tc = calls.array[k];
++            if (tc != .object) continue;
++            const id = tc.strField("id") orelse continue;
++            if (!std.mem.eql(u8, id, tid)) continue;
++            const func = tc.get("function") orelse continue;
++            if (func != .object) continue;
++            const name = func.strField("name") orelse continue;
++            if (name.len > 0) return name;
++        }
++    }
++    return null;
++}
++
+ /// ``{"type": "text", "text": text}``: a chat content part.
+ pub fn textPart(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Value {
+     const p = try json.newObject(a);
+@@ -434,3 +485,55 @@ test "a user message with a PDF file content part normalizes into image_url part
+     try std.testing.expectEqualStrings("image_url", content[1].get("type").?.string);
+     try std.testing.expectEqualStrings("image_url", content[2].get("type").?.string);
+ }
++
++test "resolveToolNames: zero-allocation fast path when explicit names are present, never overwriting them" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const messages = (try json.parse(arena.allocator(),
++        \\[{"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "shell", "arguments": {}}}]},
++        \\ {"role": "tool", "tool_call_id": "call_0", "name": "explicit_override", "content": "ok"}]
++    )).ok;
++    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
++    var cx: Cx = .{ .a = failing.allocator() };
++    const out = try resolveToolNames(&cx, messages);
++    try std.testing.expectEqual(messages.array.ptr, out.array.ptr);
++    try std.testing.expectEqualStrings("explicit_override", out.array[1].strField("name").?);
++}
++
++test "resolveToolNames: legacy colliding call_0 histories resolve to nearest preceding call without future leakage" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: Cx = .{ .a = arena.allocator() };
++    const messages = (try json.parse(cx.a,
++        \\[{"role": "user", "content": "go"},
++        \\ {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "shell", "arguments": {}}}]},
++        \\ {"role": "tool", "tool_call_id": "call_0", "content": "r1"},
++        \\ {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": {}}}]},
++        \\ {"role": "tool", "tool_call_id": "call_0", "name": "", "content": "r2"},
++        \\ {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "edit", "arguments": {}}}]},
++        \\ {"role": "tool", "tool_call_id": "call_0", "content": "r3"}]
++    )).ok;
++    const out = try resolveToolNames(&cx, messages);
++    try std.testing.expectEqualStrings("shell", out.array[2].strField("name").?);
++    try std.testing.expectEqualStrings("read", out.array[4].strField("name").?);
++    try std.testing.expectEqualStrings("edit", out.array[6].strField("name").?);
++}
++
++test "resolveToolNames: parallel tool calls in any result order and orphan tool_call_id" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: Cx = .{ .a = arena.allocator() };
++    const messages = (try json.parse(cx.a,
++        \\[{"role": "user", "content": "go"},
++        \\ {"role": "assistant", "content": "", "tool_calls": [
++        \\   {"id": "call_a", "type": "function", "function": {"name": "shell", "arguments": {}}},
++        \\   {"id": "call_b", "type": "function", "function": {"name": "read", "arguments": {}}}]},
++        \\ {"role": "tool", "tool_call_id": "call_b", "content": "second first"},
++        \\ {"role": "tool", "tool_call_id": "call_a", "content": "first second"},
++        \\ {"role": "tool", "tool_call_id": "call_orphan", "content": "orphan"}]
++    )).ok;
++    const out = try resolveToolNames(&cx, messages);
++    try std.testing.expectEqualStrings("read", out.array[2].strField("name").?);
++    try std.testing.expectEqualStrings("shell", out.array[3].strField("name").?);
++    try std.testing.expect(out.array[4].strField("name") == null);
++}
+diff --git a/zig/src/server/openai_calls.zig b/zig/src/server/openai_calls.zig
+index 4588f269f..47c8315fb 100644
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -18,7 +18,8 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+         reply.content = try r.plan.policy.parsedContent(r.a, reply.content);
+         if (!reply.native_cut_calls) reply.finish_reason = "tool_calls";
+         reply.tool_calls_streamed = false;
+-        return if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls;
++        const kept = if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls;
++        return if (r.srv.text.native_inkling2) try numbered(r, kept) else kept;
+     }
+     const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
+     if (parsed.rejected_envelopes > 0) {
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index 346ac0c55..d65a962cc 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -42,9 +42,10 @@ pub fn renderRequest(srv: *Server, cx: *Cx, messages: Value, tools: []const Valu
+ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, require_off: bool, starts: ?*[]const u32) errors.Refused![]const u32 {
+     const messages_in = if (srv.text.vtable.format == .kimi) messages else try messages_mod.normalizeWith(cx, messages, srv.late_system, srv.needs_user_after_tool, srv.media());
+     const normalized = if (srv.text.vtable.format == .kimi or srv.text.native_deepseek) messages_in else try messages_mod.toolArguments(cx, messages_in);
++    const resolved = if (srv.text.native_inkling2) try messages_mod.resolveToolNames(cx, normalized) else normalized;
+     // Flash Next's positional tool_response blocks carry no call IDs.
+-    if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and normalized == .array)
+-        try messages_mod.orderParallelResults(cx.a, normalized.array);
++    if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and resolved == .array)
++        try messages_mod.orderParallelResults(cx.a, resolved.array);
+     var problem: []const u8 = "";
+     const options: model_text.RenderOptions = .{
+         .tools = if (tools.len > 0) Value{ .array = @constCast(tools) } else null,
+@@ -56,7 +57,7 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
+         .response_format = cx.template_fields.get("response_format"),
+         .images = srv.info.vision != null,
+     };
+-    const rendered = render(srv, cx.a, normalized, options, &problem, starts) catch |e| switch (e) {
++    const rendered = render(srv, cx.a, resolved, options, &problem, starts) catch |e| switch (e) {
+         error.OutOfMemory => return error.OutOfMemory,
+         error.Template => return cx.fail(.request, "{s}", .{problem}),
+     };
+-- 
+2.43.0
+

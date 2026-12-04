@@ -1,0 +1,166 @@
+From 7e54ad3c5d51d5c856420a0f9e96c9574f199925 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 00:10:48 +0500
+Subject: [PATCH] inkling2: fix evictLru global LRU ordering for idle shared
+ snapshot groups (BUG-L2-2)
+
+---
+ zig/src/families/inkling2/cow_cache_test.zig | 89 ++++++++++++++++++++
+ zig/src/families/inkling2/kept.zig           | 33 +++++---
+ 2 files changed, 112 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/families/inkling2/cow_cache_test.zig b/zig/src/families/inkling2/cow_cache_test.zig
+index 8a18842bd..f930bfb7b 100644
+--- a/zig/src/families/inkling2/cow_cache_test.zig
++++ b/zig/src/families/inkling2/cow_cache_test.zig
+@@ -459,6 +459,95 @@ test "cow_cache: 8 alternating 40K sessions on PARALLEL=4 suffer 0 evictions in
+     }
+ }
+ 
++test "cow_cache: BUG-L2-2 full-pool global LRU evicts ancient idle shared group before newer 6x 40K sessions" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const conv_bytes: usize = 48 * 2 * 3 * (2 * 128 + 4608) * 4;
++
++    // Exact 240-page pool (6 * 40 pages):
++    // 1. Seed an ancient idle shared group (snap 101 & snap 102 sharing the exact same 40 pages, page_refs == 2).
++    // 2. Seed 5 newer single-snapshot 40K sessions S1..S5 (snaps 201..205, 200 pages total -> pool 100% full, 0 free).
++    // 3. Session S6 (snap 206) arrives needing 40 pages:
++    //    Old buggy Pass 1 (page_refs == 1 preference) skipped ancient shared group {101,102} and evicted S1 (201).
++    //    Strict global LRU must evict ancient shared group {101, 102} first and preserve ALL 6 newer sessions S1..S6!
++    var st = try initTestState(gpa, &d, &c, 4, 240, 1024, 2, true);
++    defer st.deinit();
++    var store: kept.Store = .{ .gpa = gpa };
++    defer store.deinit();
++
++    // Ancient idle shared snapshot group: snaps 101 and 102 share the exact same 40 pages (all page_refs == 2).
++    st.slot_active[0] = true;
++    try st.ensureWritablePages(&d, stream, 0, 0, 40960, &store);
++    st.pos[0] = 40960;
++    try store.save(&d, stream, &c, &st, 0, 101, 40960, conv_bytes);
++    try store.save(&d, stream, &c, &st, 0, 102, 40960, conv_bytes);
++    st.slot_active[0] = false;
++    st.freeSlotPages(0);
++    try std.testing.expectEqual(@as(usize, 200), st.free_pages);
++    for (store.map.get(101).?.pages) |p| try std.testing.expectEqual(@as(u32, 2), st.page_refs[p]);
++
++    // 5 newer single-snapshot 40K sessions S1..S5 (snaps 201..205) fill the remaining 200 pages completely.
++    for (0..5) |i| {
++        const slot = i % 4;
++        st.slot_active[slot] = true;
++        try st.ensureWritablePages(&d, stream, slot, 0, 40960, &store);
++        st.pos[slot] = 40960;
++        try store.save(&d, stream, &c, &st, slot, 201 + i, 40960, conv_bytes);
++        st.slot_active[slot] = false;
++        st.freeSlotPages(slot);
++    }
++    try std.testing.expectEqual(@as(usize, 0), st.free_pages);
++
++    // 6th session S6 (snap 206) arrives under 0-free pressure -> MUST evict ancient shared group {101, 102}, keeping S1..S5!
++    st.slot_active[1] = true;
++    try st.ensureWritablePages(&d, stream, 1, 0, 40960, &store);
++    st.pos[1] = 40960;
++    try store.save(&d, stream, &c, &st, 1, 206, 40960, conv_bytes);
++    st.slot_active[1] = false;
++    st.freeSlotPages(1);
++
++    try std.testing.expect(!store.holds(101));
++    try std.testing.expect(!store.holds(102));
++    for (0..6) |i| {
++        try std.testing.expect(store.holds(201 + i));
++    }
++    try std.testing.expectEqual(@as(usize, 0), st.free_pages);
++    try verifyRefcounts(&st);
++
++    // Verify all 6 newer sessions restore cleanly across slots.
++    for (0..6) |i| {
++        const slot = (i + 2) % 4;
++        try store.restore(&d, stream, &c, &st, slot, 201 + i);
++        try std.testing.expectEqual(@as(usize, 40960), st.pos[slot]);
++        st.slot_active[slot] = false;
++        st.freeSlotPages(slot);
++    }
++
++    // Also verify active-slot pinned snapshot is skipped in Pass 1 while idle snapshots remain reclaimable.
++    // Restore S1 (201) onto active slot 0 (making 201 active-pinned, while S2=202 is oldest idle).
++    // Now S1 was just touched (MRU), so let's touch S2..S6? No, just pin 202 on active slot 0 directly before touching 203..206:
++    // Actually restore 202 (currently oldest? 201..206 were restored in order 201..206, so 201 is oldest!).
++    // Pin 201's pages onto active slot 0 without touching 201's use_seq (simulating a long-running active slot),
++    // then request 40 pages on slot 1 -> Pass 1 must skip active-pinned 201 and evict oldest idle 202!
++    const p201 = store.map.get(201).?.pages;
++    st.mapSlotPages(0, p201);
++    st.slot_active[1] = true;
++    try st.ensureWritablePages(&d, stream, 1, 0, 40960, &store);
++    try std.testing.expect(store.holds(201)); // active-pinned snapshot preserved!
++    try std.testing.expect(!store.holds(202)); // oldest idle snapshot evicted!
++    st.slot_active[0] = false;
++    st.freeSlotPages(0);
++    st.slot_active[1] = false;
++    st.freeSlotPages(1);
++
++    for ([_]u64{ 101, 102, 201, 202, 203, 204, 205, 206 }) |id| store.dropWithState(id, &st);
++    try std.testing.expectEqual(@as(usize, 240), st.free_pages);
++    try verifyRefcounts(&st);
++}
++
+ test "cow_cache: simulated Rank 0 + Follower follow.Header wire stream maintains bit-exact page-table and refcount parity" {
+     const gpa = std.testing.allocator;
+     FakeDriver.reset();
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index 9288af962..2398fddd9 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -126,9 +126,29 @@ pub const Store = struct {
+         };
+     }
+ 
++    fn pagePinnedByActiveSlot(st: *const fw.State, logical_p: usize, phys: u32) bool {
++        if (logical_p >= st.max_pages) return false;
++        const target: i32 = @intCast(phys);
++        for (0..st.slots) |sl| {
++            if (!st.slot_active[sl]) continue;
++            if (st.page_table_host[sl * st.max_pages + logical_p] == target) return true;
++        }
++        return false;
++    }
++
++    fn hasNonActivePage(st: *const fw.State, pages: []const u32) bool {
++        for (pages, 0..) |phys, p| {
++            if (!pagePinnedByActiveSlot(st, p, phys)) return true;
++        }
++        return false;
++    }
++
+     /// Deterministically evict one LRU detached snapshot to reclaim global pool pages across all TP ranks.
+-    /// Pass 1 picks the LRU live detached snapshot with >= 1 exclusive page (`page_refs[p] == 1`) that frees
+-    /// pool pages immediately; Pass 2 falls back to the LRU live detached snapshot to break shared-idle groups.
++    /// Pass 1 picks strictly by global LRU `(use_seq, id)` among live detached snapshots that hold at least
++    /// one page not currently mapped by an active slot (so ancient idle shared snapshot groups are broken and
++    /// reclaimed before newer sessions, instead of preferring `page_refs == 1`). Pass 2 falls back to strict
++    /// global LRU among all live detached snapshots if every snapshot is fully pinned by active slots (allowing
++    /// in-place CoW refcount release when the pool is full).
+     pub fn evictLru(s: *Store, st: *fw.State, stream: cuda.Stream) bool {
+         var best_id: ?u64 = null;
+         var best_seq: u64 = std.math.maxInt(u64);
+@@ -138,14 +158,7 @@ pub const Store = struct {
+             while (it.next()) |entry| {
+                 const x = entry.value_ptr;
+                 if (!x.detached or x.buf == null or x.pages.len == 0) continue;
+-                if (pass == 0) {
+-                    var frees_now = false;
+-                    for (x.pages) |p| if (st.page_refs[p] == 1) {
+-                        frees_now = true;
+-                        break;
+-                    };
+-                    if (!frees_now) continue;
+-                }
++                if (pass == 0 and !hasNonActivePage(st, x.pages)) continue;
+                 const id = entry.key_ptr.*;
+                 if (best_id == null or x.use_seq < best_seq or (x.use_seq == best_seq and id < best_id.?)) {
+                     best_id = id;
+-- 
+2.43.0
+

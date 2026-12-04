@@ -1,0 +1,104 @@
+From cf691a1f24c1329c7521c13d493a65885c43df87 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 01:02:02 +0500
+Subject: [PATCH] inkling2: align async_conv to 16B for int4 LDG.E.128 and
+ guard short tail slices under MXFP8 (Lever #3, 0117)
+
+---
+ zig/src/families/inkling2/forward.zig      | 13 ++++++------
+ zig/src/families/inkling2/forward_test.zig | 23 ++++++++++++++++++++++
+ 2 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 100c76d9b..ab818c992 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1071,7 +1071,7 @@ pub fn layoutFull(n: usize, ni: usize, nt: usize, ns: usize, nm: usize, nas: usi
+     const mono = stripes + ns * @sizeOf(kernels.Seg);
+     const async_s0 = mono + nm * @sizeOf(kernels.Tile);
+     const async_s1 = async_s0 + nas * @sizeOf(kernels.Seg);
+-    const async_c = async_s1 + nas * @sizeOf(kernels.Seg);
++    const async_c = if (nas > 0) std.mem.alignForward(usize, async_s1 + nas * @sizeOf(kernels.Seg), 16) else async_s1;
+     return .{
+         .segs = .{ at0, at0 + seg },
+         .conv = at0 + 2 * seg,
+@@ -1093,7 +1093,7 @@ pub fn layout(n: usize, ni: usize, nt: usize, ns: usize, nas: usize) Layout {
+ const stage_tail = 256;
+ 
+ fn stageBytes(n: usize, ni: usize, nt: usize) usize {
+-    return layoutFull(n, ni, nt, @max(maxStripes(n), max_plan_stripes), max_mono_tiles, maxAsyncSlices(n)).end + stage_tail;
++    return layoutFull(n, ni, nt, @max(maxStripes(n), max_plan_stripes), max_mono_tiles, maxAsyncSlices(n)).end + 16 + stage_tail;
+ }
+ 
+ /// A global query stripe's rows are a multiple of this: the prompt kernel's (row, head) blocks fall as in one call.
+@@ -1636,6 +1636,7 @@ pub const Forward = struct {
+                 try host.appendSlice(gpa, std.mem.asBytes(&one));
+             }
+         }
++        if (nas > 0) try host.appendNTimes(gpa, 0, lay.async_conv - host.items.len);
+         for (0..nas) |sl| {
+             const r0 = sl * async_slice_rows;
+             const m = @min(async_slice_rows, n - r0);
+@@ -1743,7 +1744,7 @@ pub const Forward = struct {
+                     const ao_s = b.ao + r0 * h * 2;
+                     const sl_conv_segs = base + lay.async_conv + sl * 16;
+                     const mxfp8_sl = mxfp8_qg and m >= 128;
+-                    if (!mxfp8_sl) try f.proj(s, &sd.dense, a.r, null, exAt(qp, i, 3), xq_s, m, b.r, .bf16);
++                    if (!mxfp8_sl) try f.proj(s, &sd.dense, a.r, null, if (mxfp8_qg) 0 else exAt(qp, i, 3), xq_s, m, b.r, .bf16);
+                     try f.proj(s, &sd.dense, a.k, null, exAt(qp, i, 1), xk_s, m, b.kf, .f32);
+                     try f.proj(s, &sd.dense, a.v, null, exAt(qp, i, 2), xv_s, m, b.vf, .f32);
+                     try ops.rowdot(k, s, xq_s, a.sink, b.sink, m, f.shape.heads, h, true, false);
+@@ -1761,8 +1762,8 @@ pub const Forward = struct {
+                         try g.runMxfp8(s, m, wr.n, wr.k, xb.q, xb.s, qp.?.at(i % 2, 3), qp.?.scaleAt(i % 2, 3, wr), b.r);
+                         try g.runMxfp8(s, m, wg.n, wg.k, xb.q, xb.s, qp.?.at(i % 2, 4), qp.?.scaleAt(i % 2, 4, wg), b.gate);
+                     } else {
+-                        try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq_s, m, b.q, .bf16);
+-                        try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq_s, m, b.gate, .bf16);
++                        try f.dense8(a.q, if (a.fp8) |q| q.q else null, if (mxfp8_qg) 0 else exAt(qp, i, 0), xq_s, m, b.q, .bf16);
++                        try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, if (mxfp8_qg) 0 else exAt(qp, i, 4), xq_s, m, b.gate, .bf16);
+                     }
+                     // Strictly causal K/V short convs update cv[0]/cv[1] in order across micro-slices (0-ULP identical)
+                     try ops.conv(k, s, .{ .hist = 0, .x = b.kf, .state = cv[0], .w = a.k_conv, .dyn = if (global) b.dk else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(m), .mode = 0, .out = b.kraw, .segs = sl_conv_segs, .state_stride = @intCast(3 * kvw) }, 1);
+@@ -1790,7 +1791,7 @@ pub const Forward = struct {
+                         const ob = try g.quantizeX(k, s, b.att, m, wo.k);
+                         try g.runMxfp8(s, m, wo.n, wo.k, ob.q, ob.s, qp.?.at(i % 2, 5), qp.?.scaleAt(i % 2, 5, wo), ao_s);
+                     } else {
+-                        try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, m, ao_s, .bf16);
++                        try f.dense8(a.o, if (a.fp8) |q| q.o else null, if (mxfp8_o) 0 else exAt(qp, i, 5), b.att, m, ao_s, .bf16);
+                     }
+                     // Wait for previous slice's wait_reduce to advance K_EPOCH (already complete during slice sl compute)
+                     if (sl > 0) try s.wait(sd.roce_done);
+diff --git a/zig/src/families/inkling2/forward_test.zig b/zig/src/families/inkling2/forward_test.zig
+index 81b810ff1..766ab59e0 100644
+--- a/zig/src/families/inkling2/forward_test.zig
++++ b/zig/src/families/inkling2/forward_test.zig
+@@ -262,3 +262,26 @@ test "forward: buildGlobalStripes plans per-item stripes for 4x500 warm-turns an
+     }
+     try std.testing.expectEqual(@as(u32, 2048), covered);
+ }
++
++test "forward: layoutFull aligns async_conv to 16 bytes for int4 LDG.E.128 even when nt is odd" {
++    const kernels = @import("kernels.zig");
++    const c: cfg.Config = .{};
++    const group = c.group();
++    // Reproduce exact boundary=2048 crash: n=2562 -> nt=tileCount(2562, 6)=241 (odd), 241*8 % 16 == 8.
++    const nt_odd = kernels.tileCount(2562, group);
++    try std.testing.expectEqual(@as(usize, 241), nt_odd);
++    const l_odd = fw.layoutFull(2562, 1, nt_odd, 0, 0, fw.maxAsyncSlices(2562));
++    try std.testing.expectEqual(@as(usize, 0), l_odd.async_conv % 16);
++    try std.testing.expectEqual(@as(usize, 0), l_odd.conv % 16);
++    try std.testing.expect(l_odd.async_conv >= l_odd.async_segs[1] + 2 * @sizeOf(kernels.Seg));
++    // Also verify all odd/even tile counts across 2049..4100 stay 16-byte aligned and fit inside 8192 stageBytes.
++    for ([_]usize{ 2049, 2050, 2562, 2563, 4096, 4097, 8192 }) |n| {
++        const nt = kernels.tileCount(n, group);
++        const nas = fw.maxAsyncSlices(n);
++        const lay = fw.layoutFull(n, 1, nt, 0, 0, nas);
++        try std.testing.expectEqual(@as(usize, 0), lay.async_conv % 16);
++    }
++    // When nas == 0, no extra padding is added to end.
++    const l_noasync = fw.layoutFull(2562, 1, nt_odd, 0, 0, 0);
++    try std.testing.expectEqual(l_noasync.async_segs[1], l_noasync.end);
++}
+-- 
+2.43.0
+

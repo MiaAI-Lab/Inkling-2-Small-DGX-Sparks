@@ -1,0 +1,763 @@
+From 1765b15817c781b22b35fa448efccf800fa06734 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 20:07:06 +0500
+Subject: [PATCH 98/98] prompt_cache, inkling2: harden prompt-cache lookup,
+ promises, overwrite expiry, and SnapshotElsewhere (Issue #7)
+
+Fixes all five verified prompt-cache freeze/eviction root causes (A-E):
+- (A) lane_stream.kept(): initialize job.kept0 before lookup; on error
+  clear entry/marks/cache_promise, increment store.counts.failed, and log
+  the failure reason and cache occupancy instead of silently returning .{}.
+- (B) prompt_cache.lookupUserAt() & prompt_cache_fit.zig: add errdefer
+  rollback of resume_carry/active_rewind_at/active_rewind_key/rewind flag
+  and errdefer out.deinit(a) in marksRewind, fitting, and fittingRewind.
+- (C) lane_cache_queue.keepAt() & lane_job.zig: release every reserved
+  planned mark's promise exactly once (tracked via promise_at and capped
+  to remaining future marks), fixing leaks on failed keepBornFrame and
+  zero-net-growth replacements.
+- (D) inkling2/kept.zig, native.zig, engine.zig, cuda.zig: bind saved
+  handles and wire snap_bind_expire so kept.Store.overwrite() flags
+  prompt_cache.Store.expired() immediately (deferring drop until active
+  borrowers drain, zero zombies/UAF), unbind cleanly before closeStore,
+  and immediately reclaim idle global pages in Engine.dropState().
+- (E) inkling2/lanes.zig & lane_job.zig: return error.SnapshotElsewhere
+  when a valid snapshot lives on a busy slot and release the borrow
+  without calling resumedWithReason/expired on the live entry.
+---
+ zig/src/core/lane_cache_promise_test.zig | 279 +++++++++++++++++++++++
+ zig/src/core/lane_cache_queue.zig        |  24 +-
+ zig/src/core/lane_job.zig                |   3 +
+ zig/src/core/lane_stream.zig             |  15 +-
+ zig/src/core/prompt_cache.zig            |  44 +++-
+ zig/src/core/prompt_cache_fit.zig        |   2 +
+ zig/src/families/inkling2/engine.zig     |   4 +
+ zig/src/families/inkling2/kept.zig       |  89 +++++++-
+ zig/src/families/inkling2/lanes.zig      |   9 +-
+ zig/src/families/inkling2/native.zig     |   7 +
+ zig/src/native/cuda.zig                  |  13 ++
+ zig/src/native/cuda_host_close.zig       |   1 +
+ 12 files changed, 465 insertions(+), 25 deletions(-)
+
+diff --git a/zig/src/core/lane_cache_promise_test.zig b/zig/src/core/lane_cache_promise_test.zig
+index 8e5fb9d0f..fb7e7e757 100644
+--- a/zig/src/core/lane_cache_promise_test.zig
++++ b/zig/src/core/lane_cache_promise_test.zig
+@@ -198,3 +198,282 @@ test "queued cache: interrupted retention abandons only its own promise and prot
+     try exercise(.cancelled_protect);
+     try exercise(.cancelled_no_fit);
+ }
++
++test "Issue #7 (A+B): lookup OOM records failure, rolls back store state with zero leaks, and next lookup hits" {
++    const lane_stream = @import("lane_stream.zig");
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(a);
++    var target: lanes.fake.Fake = .{ .gpa = a };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
++    defer core.deinit();
++    var family: Fake = .{ .gpa = a };
++    var store = pc.Store.init(a, family.snapshots(), .{ .min_prompt = 0, .min_gap = 0 }, 1000);
++    defer store.deinit();
++    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
++    host.cache = &store;
++    defer host.admitted.deinit(a);
++    defer host.queued.deinit(a);
++
++    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
++    _ = family.pass(&store, words[0..4], .{});
++    try std.testing.expect(store.keepBorn(&words, 4, 4, null, &.{}, &.{}));
++    const entry = store.find(&words, &.{}, &.{}).?;
++
++    const request: api.Request = .{ .prompt = &words, .history_len = 12, .rewind_len = 8, .max_tokens = 1 };
++    var queued_job: api.LaneHost.Job = .{ .host = &host, .id = 99, .request = &request, .sink = .{ .ctx = &family, .event = event } };
++    try host.queued.append(a, &queued_job);
++
++    // Seed pre-existing rewind state to confirm transactional rollback on OOM at every allocation point.
++    store.active_rewind_at = 77;
++    store.active_rewind_key = 0xdeadbeef;
++    const misses0 = store.counts.misses;
++
++    var saw_failure = false;
++    for (0..6) |fail_at| {
++        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
++        host.gpa = failing.allocator();
++        var job: api.LaneHost.Job = .{ .host = &host, .id = 1, .request = &request, .sink = .{ .ctx = &family, .event = event }, .kept0 = 999 };
++        const before_failed = store.counts.failed;
++        const reuse = lane_stream.kept(&host, &job);
++        host.gpa = a;
++        if (store.counts.failed == before_failed + 1) {
++            saw_failure = true;
++            try std.testing.expect(reuse.saved == null);
++            try std.testing.expectEqual(@as(u32, 0), reuse.at);
++            try std.testing.expectEqual(@as(usize, 0), reuse.marks.len);
++            try std.testing.expectEqual(store.counts.kept, job.kept0);
++            try std.testing.expectEqual(@as(u64, 0), job.cache_promise.bytes);
++            try std.testing.expectEqual(@as(usize, 0), job.cache_promise.slots);
++            try std.testing.expectEqual(@as(u32, 77), store.active_rewind_at);
++            try std.testing.expectEqual(@as(u64, 0xdeadbeef), store.active_rewind_key);
++            try std.testing.expectEqual(misses0, store.counts.misses);
++            try std.testing.expectEqual(@as(u32, 0), entry.borrowers);
++        } else {
++            a.free(job.marks);
++            if (job.entry) |e| store.release(e);
++            store.active_rewind_at = 77;
++            store.active_rewind_key = 0xdeadbeef;
++        }
++    }
++    try std.testing.expect(saw_failure);
++
++    // Immediate next lookup with healthy allocator hits cleanly.
++    var ok_job: api.LaneHost.Job = .{ .host = &host, .id = 2, .request = &request, .sink = .{ .ctx = &family, .event = event } };
++    const reuse = lane_stream.kept(&host, &ok_job);
++    defer a.free(ok_job.marks);
++    try std.testing.expectEqual(entry.saved, reuse.saved.?);
++    try std.testing.expectEqual(@as(u32, 4), reuse.at);
++    try std.testing.expectEqual(@as(u32, 1), entry.borrowers);
++    store.release(ok_job.entry.?);
++}
++
++test "Issue #7 (C): failed planned keep releases mark promise so concurrent job is not starved" {
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(a);
++    var target: lanes.fake.Fake = .{ .gpa = a };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
++    defer core.deinit();
++    var family: Fake = .{ .gpa = a };
++    var snapshots = family.snapshots();
++    var vtable = snapshots.vtable.*;
++    const FailSave = struct {
++        fn save(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!pc.Saved {
++            return error.NotAtMark;
++        }
++    };
++    vtable.save = FailSave.save;
++    snapshots.vtable = &vtable;
++
++    // Budget 230: job1 promises [4 (104), 12 (112)] = 216; if mark 4 leaked, job2's mark 10 (110) could not fit beside 216.
++    var store = pc.Store.init(a, snapshots, .{ .min_prompt = 0, .min_gap = 0 }, 230);
++    defer store.deinit();
++    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
++    host.cache = &store;
++    defer host.admitted.deinit(a);
++    defer host.queued.deinit(a);
++
++    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
++    const other = [_]u32{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36 };
++    const req1: api.Request = .{ .prompt = &words, .history_len = 12, .max_tokens = 1 };
++    const req2: api.Request = .{ .prompt = &other, .history_len = 10, .max_tokens = 1 };
++    var job1: api.LaneHost.Job = .{ .host = &host, .id = 1, .request = &req1, .sink = .{ .ctx = &family, .event = event }, .marks = &.{ 4, 12 }, .cache_promise = .{ .bytes = 216, .slots = 2 } };
++    var job2: api.LaneHost.Job = .{ .host = &host, .id = 2, .request = &req2, .sink = .{ .ctx = &family, .event = event } };
++    job1.stream = try lanes.Stream.init(a, .{ .id = "j1", .prompt = &words, .max_new = 1 });
++    defer job1.stream.deinit(a);
++    try host.admitted.append(a, &job1);
++
++    // Planned keep at mark 4 fails with NotAtMark: its 104 B / 1 slot promise must be released immediately.
++    queue.keep(&host, &job1, &job1.stream, 4);
++    try std.testing.expectEqual(@as(u64, 112), job1.cache_promise.bytes);
++    try std.testing.expectEqual(@as(usize, 1), job1.cache_promise.slots);
++    try std.testing.expectEqual(@as(u64, 1), store.counts.failed);
++
++    // Concurrent job2 can now reserve its mark 10 (110 B) in the remaining 230 - 112 = 118 B room.
++    const l2 = try queue.lookup(&host, &job2);
++    defer a.free(l2.marks);
++    try std.testing.expectEqualSlices(u32, &.{10}, l2.marks);
++    if (l2.entry) |e| store.release(e);
++}
++
++test "Issue #7 (C): zero-net-growth replacement releases reserved mark exactly once" {
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(a);
++    var target: lanes.fake.Fake = .{ .gpa = a };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
++    defer core.deinit();
++    var family: Fake = .{ .gpa = a };
++    // Budget 200: only 1 entry of 104 B fits at a time -> keeping words[0..4] (104 B) evicts idle[0..4] (104 B)
++    // with ZERO net byte growth (104 -> 104) and ZERO net entry growth (1 -> 1).
++    var store = pc.Store.init(a, family.snapshots(), .{ .min_prompt = 0, .min_gap = 0 }, 200);
++    defer store.deinit();
++    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
++    host.cache = &store;
++    defer host.admitted.deinit(a);
++    defer host.queued.deinit(a);
++
++    const idle = [_]u32{ 41, 42, 43, 44, 45, 46, 47, 48 };
++    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
++    _ = family.pass(&store, idle[0..4], .{});
++    try std.testing.expect(store.keepBorn(&idle, 4, 4, null, &.{}, &.{}));
++    try std.testing.expectEqual(@as(u64, 104), store.held);
++    try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
++
++    const req: api.Request = .{ .prompt = &words, .history_len = 12, .max_tokens = 1 };
++    var job: api.LaneHost.Job = .{ .host = &host, .id = 1, .request = &req, .sink = .{ .ctx = &family, .event = event }, .marks = &.{ 4, 12 }, .cache_promise = .{ .bytes = 216, .slots = 2 } };
++    job.stream = try lanes.Stream.init(a, .{ .id = "replace", .prompt = &words, .max_new = 1 });
++    defer job.stream.deinit(a);
++    try host.admitted.append(a, &job);
++
++    _ = family.pass(&store, words[0..4], .{});
++    queue.keep(&host, &job, &job.stream, 4);
++    try std.testing.expectEqual(@as(u64, 104), store.held);
++    try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
++    try std.testing.expectEqual(@as(u64, 1), store.counts.evicted);
++    // Zero net growth still released mark 4's promise (216 -> 112, 2 -> 1).
++    try std.testing.expectEqual(@as(u64, 112), job.cache_promise.bytes);
++    try std.testing.expectEqual(@as(usize, 1), job.cache_promise.slots);
++
++    // Repeating keep at the same mark is idempotent (no double-release).
++    queue.keep(&host, &job, &job.stream, 4);
++    try std.testing.expectEqual(@as(u64, 112), job.cache_promise.bytes);
++    try std.testing.expectEqual(@as(usize, 1), job.cache_promise.slots);
++}
++
++test "Issue #7 (D): overwrite expiry defers destruction until active borrower drains with zero zombies or UAF" {
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(a);
++    var target: lanes.fake.Fake = .{ .gpa = a };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
++    defer core.deinit();
++    var family: Fake = .{ .gpa = a };
++    var store = pc.Store.init(a, family.snapshots(), .{ .min_prompt = 0, .min_gap = 0 }, 1000);
++    defer store.deinit();
++    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
++    host.cache = &store;
++    defer host.admitted.deinit(a);
++    defer host.queued.deinit(a);
++
++    const words = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
++    _ = family.pass(&store, words[0..4], .{});
++    try std.testing.expect(store.keepBorn(&words, 4, 4, null, &.{}, &.{}));
++    try std.testing.expectEqual(@as(usize, 1), family.live);
++
++    const req: api.Request = .{ .prompt = &words, .history_len = 6, .max_tokens = 1 };
++    var borrower: api.LaneHost.Job = .{ .host = &host, .id = 1, .request = &req, .sink = .{ .ctx = &family, .event = event }, .started = true };
++    borrower.stream = try lanes.Stream.init(a, .{ .id = "borrower", .prompt = &words, .max_new = 1 });
++    defer borrower.stream.deinit(a);
++    const l = try queue.lookup(&host, &borrower);
++    defer a.free(l.marks);
++    borrower.entry = l.entry;
++    const saved = borrower.entry.?.saved;
++    try std.testing.expectEqual(@as(u32, 1), borrower.entry.?.borrowers);
++
++    // Backend overwrite notifies store.expired(saved) while borrower is still in flight.
++    store.expired(saved);
++    store.expired(saved); // idempotent
++    store.collectExpired();
++    try std.testing.expect(borrower.entry.?.expired);
++    try std.testing.expect(store.find(&words, &.{}, &.{}) == null); // hidden from new lookups (no zombie hits)
++    try std.testing.expectEqual(@as(u64, 1), store.counts.evicted);
++    try std.testing.expectEqual(@as(usize, 1), family.live); // deferred destruction: still alive while borrowed!
++
++    // Borrower observes stale snapshot and reports it -> last borrower drains -> entry destroyed immediately.
++    borrower.stream.reuse_failed = true;
++    borrower.stream.reuse_error = error.SnapshotStale;
++    borrower.reported();
++    try std.testing.expectEqual(@as(usize, 0), family.live);
++    try std.testing.expectEqual(@as(u64, 0), store.held);
++    try std.testing.expectEqual(@as(usize, 0), store.entries.items.len);
++}
++
++test "Issue #7 (E): two concurrent agents sharing a prefix release SnapshotElsewhere without expiring live snapshot" {
++    var cfg = try lanes.Config.init(a, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(a);
++    var target: lanes.fake.Fake = .{ .gpa = a };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(a, &cfg, target.stepped(), clock.clock());
++    defer core.deinit();
++    var family: Fake = .{ .gpa = a };
++    var store = pc.Store.init(a, family.snapshots(), .{ .min_prompt = 0, .min_gap = 0 }, 1000);
++    defer store.deinit();
++    var host = api.LaneHost.init(a, std.testing.io, &core, .{ .lanes = 2 });
++    host.cache = &store;
++    defer host.admitted.deinit(a);
++    defer host.queued.deinit(a);
++
++    const words_a = [_]u32{ 1, 2, 3, 4, 5, 6, 10, 11 };
++    const words_b = [_]u32{ 1, 2, 3, 4, 5, 6, 20, 21 };
++    _ = family.pass(&store, words_a[0..4], .{});
++    try std.testing.expect(store.keepBorn(&words_a, 4, 4, null, &.{}, &.{}));
++    const entry = store.find(&words_a, &.{}, &.{}).?;
++
++    const req_a: api.Request = .{ .prompt = &words_a, .history_len = 6, .max_tokens = 1 };
++    const req_b: api.Request = .{ .prompt = &words_b, .history_len = 6, .max_tokens = 1 };
++    var agent_a: api.LaneHost.Job = .{ .host = &host, .id = 1, .request = &req_a, .sink = .{ .ctx = &family, .event = event }, .started = true };
++    var agent_b: api.LaneHost.Job = .{ .host = &host, .id = 2, .request = &req_b, .sink = .{ .ctx = &family, .event = event }, .started = true };
++    agent_a.stream = try lanes.Stream.init(a, .{ .id = "agent-a", .prompt = &words_a, .max_new = 1 });
++    defer agent_a.stream.deinit(a);
++    agent_b.stream = try lanes.Stream.init(a, .{ .id = "agent-b", .prompt = &words_b, .max_new = 1 });
++    defer agent_b.stream.deinit(a);
++
++    const la = try queue.lookup(&host, &agent_a);
++    defer a.free(la.marks);
++    const lb = try queue.lookup(&host, &agent_b);
++    defer a.free(lb.marks);
++    agent_a.entry = la.entry;
++    agent_b.entry = lb.entry;
++    try std.testing.expectEqual(entry, agent_a.entry.?);
++    try std.testing.expectEqual(entry, agent_b.entry.?);
++    try std.testing.expectEqual(@as(u32, 2), entry.borrowers);
++
++    // Agent A claims Slot 0 and restores cleanly.
++    agent_a.stream.cached = 4;
++    agent_a.stream.reuse_failed = false;
++    agent_a.reported();
++    try std.testing.expectEqual(@as(u64, 1), store.counts.hits);
++    try std.testing.expectEqual(@as(u32, 1), entry.borrowers);
++    try std.testing.expect(!entry.expired);
++
++    // Agent B is routed to Slot 1 because Slot 0 is busy -> SnapshotElsewhere must NOT expire entry!
++    agent_b.stream.reuse_failed = true;
++    agent_b.stream.reuse_error = error.SnapshotElsewhere;
++    agent_b.reported();
++    try std.testing.expect(!entry.expired);
++    try std.testing.expectEqual(@as(u32, 0), entry.borrowers);
++    try std.testing.expectEqual(@as(u64, 0), store.counts.failed);
++    try std.testing.expectEqual(@as(u64, 0), store.counts.evicted);
++    try std.testing.expectEqual(@as(usize, 1), family.live);
++
++    // Next turn immediately hits the preserved snapshot.
++    const next = store.find(&words_b, &.{}, &.{});
++    try std.testing.expectEqual(entry, next.?);
++}
+diff --git a/zig/src/core/lane_cache_queue.zig b/zig/src/core/lane_cache_queue.zig
+index 7a8852782..2d3db0481 100644
+--- a/zig/src/core/lane_cache_queue.zig
++++ b/zig/src/core/lane_cache_queue.zig
+@@ -60,6 +60,7 @@ pub fn lookup(h: *LaneHost, job: *Job) !pc.Lookup {
+     store.reservation_guard = snapshot.guard();
+     store.reservation_guard.?.promise = &job.cache_promise;
+     defer store.reservation_guard = before;
++    job.promise_at = 0;
+     errdefer job.cache_promise = .{};
+     const r = job.request;
+     const previous_salt = store.salt;
+@@ -137,10 +138,27 @@ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool,
+     }
+     const held = store.held;
+     const slots = store.entries.items.len;
+-    _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
++    const ok = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, stream, job.request.chunks, h.spans(job.request), job.request.images, job.frame);
+     if (!planned) return;
+-    job.cache_promise.bytes -|= store.held -| held;
+-    job.cache_promise.slots -|= store.entries.items.len -| slots;
++    if (at > job.promise_at) {
++        job.promise_at = at;
++        if (ok) {
++            job.cache_promise.bytes -|= store.held -| held;
++            job.cache_promise.slots -|= store.entries.items.len -| slots;
++        } else if (std.mem.indexOfScalar(u32, job.marks, at) != null) {
++            job.cache_promise.bytes -|= store.family.vtable.bytes(store.family.ptr, at);
++            job.cache_promise.slots -|= 1;
++        }
++        // Cap remaining promise to future marks > at so failed keeps and zero-net-growth replacements never leak room.
++        var rem_bytes: u64 = 0;
++        var rem_slots: usize = 0;
++        for (job.marks) |m| if (m > at) {
++            rem_bytes +|= store.family.vtable.bytes(store.family.ptr, m);
++            rem_slots +|= 1;
++        };
++        job.cache_promise.bytes = @min(job.cache_promise.bytes, rem_bytes);
++        job.cache_promise.slots = @min(job.cache_promise.slots, rem_slots);
++    }
+     if (job.marks.len == 0 or at >= job.marks[job.marks.len - 1]) job.cache_promise = .{};
+ }
+ 
+diff --git a/zig/src/core/lane_job.zig b/zig/src/core/lane_job.zig
+index c394a98a7..e833476f2 100644
+--- a/zig/src/core/lane_job.zig
++++ b/zig/src/core/lane_job.zig
+@@ -35,6 +35,7 @@ pub const Job = struct {
+     entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
+     lent: ?u64 = null, // a filling job's kept state (its serial), given back until its first call borrows it again
+     cache_promise: @import("prompt_cache_reserve.zig").Room = .{}, // net room for this pass, until kept or ended
++    promise_at: u32 = 0, // highest planned mark whose promise has already been accounted for (exact-once release)
+     marks: []const u32 = &.{}, // where the pass keeps states (gpa-owned)
+     frame: u32 = 0, // exact family frame, before its compact cache-word hash
+     key: []u32 = &.{}, // the request's cache key with its image frame in the first word (gpa-owned); empty: its own
+@@ -85,6 +86,8 @@ pub const Job = struct {
+         const store = job.host.cache orelse return;
+         if (!job.started) return store.release(e);
+         job.stream.reuse.saved = null; // the backend restores before its first chunk; a later keep may free it
++        // Busy-slot contention (SnapshotElsewhere): release borrow without expiring the valid snapshot on another slot.
++        if (job.stream.reuse_failed) if (job.stream.reuse_error) |err| if (err == error.SnapshotElsewhere) return store.release(e);
+         const ok = !job.stream.reuse_failed and job.stream.cached == e.at;
+         if (job.stream.reuse_failed or ok) store.resumedWithReason(e, job.cacheKey(), if (ok) null else job.stream.reuse_error orelse error.RestoreRejected) else store.release(e);
+     }
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index b9c188c35..58f5772da 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -87,11 +87,19 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+ }
+ 
+ /// The job's kept state looked up: its entry borrowed, its marks and promise planned from what it resumes.
+-fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
++pub fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
+     const store = h.cache.?;
+-    const l = @import("lane_cache_queue.zig").lookup(h, job) catch return .{};
+-    job.entry = l.entry;
+     job.kept0 = store.counts.kept;
++    const l = @import("lane_cache_queue.zig").lookup(h, job) catch |err| {
++        job.entry = null;
++        job.marks = &.{};
++        job.cache_promise = .{};
++        job.promise_at = 0;
++        store.counts.failed += 1;
++        @import("prompt_cache.zig").note("prompt cache lookup failed ({s}); held={d} MiB budget={d} MiB entries={d}", .{ @errorName(err), store.held >> 20, store.budget >> 20, store.entries.items.len });
++        return .{};
++    };
++    job.entry = l.entry;
+     job.marks = l.marks;
+     return .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted } };
+ }
+@@ -101,6 +109,7 @@ pub fn lookAgain(h: *LaneHost, job: *Job) void {
+     h.gpa.free(job.marks);
+     job.marks = &.{};
+     job.cache_promise = .{};
++    job.promise_at = 0;
+     job.stream.reuse = kept(h, job);
+     job.stream.fill_at.store(job.stream.reuse.at, .monotonic);
+     h.lock();
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index c2aa44b0a..64d7895b6 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -329,6 +329,14 @@ pub const Store = struct {
+ 
+     /// `lookupUser`; with `disk` false only RAM states (a retry after a refusal must not recall the refused one).
+     fn lookupUserAt(s: *Store, a: Allocator, prompt: []const u32, born: u32, history_len: u32, rewind_len: u32, user_end: u32, shared: []const u32, starts: []const u32, spans: []const modes.Span, disk: bool) !Lookup {
++        const prev_resume_carry = s.resume_carry;
++        const prev_active_rewind_at = s.active_rewind_at;
++        const prev_active_rewind_key = s.active_rewind_key;
++        errdefer {
++            s.resume_carry = prev_resume_carry;
++            s.active_rewind_at = prev_active_rewind_at;
++            s.active_rewind_key = prev_active_rewind_key;
++        }
+         s.resume_carry = .{};
+         s.collectExpired();
+         const endpoint = if (s.rules.planned) s.startAt(starts, history_len) else history_len;
+@@ -341,19 +349,11 @@ pub const Store = struct {
+             s.active_rewind_at = at; // a state kept under min_gap before it is the rewind state: no new copy
+         };
+         s.active_rewind_key = if (s.active_rewind_at > 0) sharedKey(prompt[0 .. s.active_rewind_at + s.rules.lookahead]) else 0;
+-        for (s.entries.items) |kept| if (s.active_rewind_at > 0 and kept.salt == s.salt and kept.at == s.active_rewind_at and kept.tokens.len <= prompt.len and
+-            std.mem.eql(u32, kept.tokens, prompt[0..kept.tokens.len]) and modes.equal(kept.decode_spans, spans, kept.at) and images.matches(s, kept))
+-        {
+-            kept.rewind = true;
+-        };
+         const e = if (disk)
+             rows.read.recall(s, prompt, born, starts, spans, s.recall(prompt, born, starts, spans, s.find(prompt, starts, spans)))
+         else
+             s.find(prompt, starts, spans);
+-        @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
+-        if (e == null) s.counts.misses += 1;
+         const miss = @import("prompt_cache_miss.zig").derive(s, prompt, starts, spans, e);
+-        if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;
+         const from = if (e) |x| x.at else 0;
+         const ordinary = if (s.active_rewind_at == 0)
+             try s.fitting(a, try s.marksRewind(a, prompt, from, history_len, 0, shared, starts, spans, if (e) |x| x.last else &.{}))
+@@ -368,16 +368,35 @@ pub const Store = struct {
+             a.free(marks_);
+             return err;
+         };
+-        for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
+-            const at = if (s.rules.planned) s.startAt(starts, w) else w;
+-            for (marked) |m| if (m == at or (m < at and !s.rules.planned and prompt.len < s.rules.min_prompt)) s.noteShared(prompt[0 .. m + s.rules.lookahead]);
+-        }
+         var primary = @import("prompt_cache_reserve.zig").endpointFor(s, prompt, from, history_len, starts, spans);
+         if (history_len == 0 and primary == 0) for (marked) |at| {
+             if (at != s.active_rewind_at) primary = @max(primary, at);
+         };
++        // Stage rewind flags and reserve/fitting before committing counters so OOM leaves store state consistent.
++        var rewind_marked: ?*Entry = null;
++        var rewind_prev: bool = false;
++        errdefer if (rewind_marked) |kept| {
++            kept.rewind = rewind_prev;
++        };
++        for (s.entries.items) |kept| if (s.active_rewind_at > 0 and kept.salt == s.salt and kept.at == s.active_rewind_at and kept.tokens.len <= prompt.len and
++            std.mem.eql(u32, kept.tokens, prompt[0..kept.tokens.len]) and modes.equal(kept.decode_spans, spans, kept.at) and images.matches(s, kept))
++        {
++            if (rewind_marked == null) {
++                rewind_marked = kept;
++                rewind_prev = kept.rewind;
++            }
++            kept.rewind = true;
++            break;
++        };
+         s.reserve(prompt, born, e, marked, spans, primary);
+         const fitted = try @import("prompt_cache_reserve.zig").fitting(s, a, prompt, marked, spans, e, born, primary);
++        @import("prompt_cache_divergence.zig").report(s, prompt, spans, e);
++        if (e == null) s.counts.misses += 1;
++        if (miss.reason != .none) s.miss_counts[@backingInt(miss.reason)] += 1;
++        for (shared) |w| { // the shared cuts this pass keeps, and a short prompt's mark inside a shared block: other conversations resume them
++            const at = if (s.rules.planned) s.startAt(starts, w) else w;
++            for (fitted) |m| if (m == at or (m < at and !s.rules.planned and prompt.len < s.rules.min_prompt)) s.noteShared(prompt[0 .. m + s.rules.lookahead]);
++        }
+         if (e) |entry| entry.borrowers += 1;
+         return .{ .entry = e, .marks = fitted, .miss = miss };
+     }
+@@ -439,6 +458,7 @@ pub const Store = struct {
+         const short = !s.rules.planned and prompt.len < s.rules.min_prompt; // the history's mark only, where the pass cuts a chunk anyway
+         if (short and s.rules.chunk == 0) return &.{};
+         var out: std.ArrayList(u32) = .empty;
++        errdefer out.deinit(a);
+         var want: std.ArrayList(u32) = .empty;
+         defer want.deinit(a);
+         // a warm pass (its history the whole prompt) keeps where a state can be keyed, its lookahead before the end
+diff --git a/zig/src/core/prompt_cache_fit.zig b/zig/src/core/prompt_cache_fit.zig
+index 8fd9fb05b..e61bc33f5 100644
+--- a/zig/src/core/prompt_cache_fit.zig
++++ b/zig/src/core/prompt_cache_fit.zig
+@@ -7,6 +7,7 @@ const pc = @import("prompt_cache.zig");
+ pub fn fitting(s: *pc.Store, a: Allocator, marks_: []const u32) ![]const u32 {
+     defer a.free(marks_);
+     var out: std.ArrayList(u32) = .empty;
++    errdefer out.deinit(a);
+     for (marks_) |at| {
+         if (s.hold) break; // memory pressure: the pass keeps nothing new, so none is planned
+         const bytes = s.family.vtable.bytes(s.family.ptr, at);
+@@ -22,6 +23,7 @@ pub fn fitting(s: *pc.Store, a: Allocator, marks_: []const u32) ![]const u32 {
+ pub fn fittingRewind(s: *pc.Store, a: Allocator, marks_: []const u32, endpoint: u32, rewind: u32, endpoint_bytes: u64) ![]const u32 {
+     defer a.free(marks_);
+     var out: std.ArrayList(u32) = .empty;
++    errdefer out.deinit(a);
+     var used: u64 = 0;
+     if (endpoint_bytes <= s.budget and endpoint_bytes > 0) {
+         used = endpoint_bytes;
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 9fd115f1c..5953d659b 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -690,7 +690,11 @@ pub const Engine = struct {
+ 
+     pub fn dropState(e: *Engine, id: u64) void {
+         e.stream.synchronize() catch {};
++        const slot = e.states.slotOf(id);
+         e.states.drop(id);
++        if (slot) |s| if (e.st) |*st| {
++            if (st.pool_pages > 0 and s < st.slots and !st.slot_active[s] and e.states.on(s) == 0) st.freeSlotPages(s);
++        };
+     }
+ };
+ 
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index f298178d5..f70db1ef3 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -4,8 +4,15 @@ const cuda = @import("cuda");
+ const cfg = @import("shape.zig");
+ const fw = @import("forward.zig");
+ 
+-/// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it).
+-const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
++/// Callback into prompt_cache.Store.expired(saved); runs on engine thread (flag-only, no alloc/drop/peer cmd).
++pub const Expire = struct {
++    ctx: *anyopaque,
++    call: *const fn (*anyopaque, *anyopaque) void,
++};
++
++/// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it),
++/// and its bound `prompt_cache.Saved` handle (cleared once `on_expire` is notified).
++const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer, saved: ?*anyopaque = null };
+ 
+ /// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+ pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
+@@ -30,13 +37,26 @@ fn scaleBytes(st: *const fw.State) usize {
+ pub const Store = struct {
+     gpa: std.mem.Allocator,
+     map: std.AutoHashMapUnmanaged(u64, Snap) = .empty,
++    on_expire: ?Expire = null,
+ 
+     pub fn deinit(s: *Store) void {
++        s.on_expire = null;
+         var it = s.map.valueIterator();
+         while (it.next()) |x| if (x.buf) |*b| b.free();
+         s.map.deinit(s.gpa);
+     }
+ 
++    /// Associate a saved snapshot id with its prompt-cache `Saved` handle so `overwrite` can expire it immediately.
++    pub fn bindSaved(s: *Store, id: u64, saved: *anyopaque) void {
++        if (s.map.getPtr(id)) |x| x.saved = saved;
++    }
++
++    /// The slot of snapshot `id` (even if overwritten), for page reclamation on `dropState`.
++    pub fn slotOf(s: *const Store, id: u64) ?usize {
++        const x = s.map.get(id) orelse return null;
++        return x.slot;
++    }
++
+     /// The slot's state at `at` copied under `id`.
+     pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
+         if (s.map.contains(id)) return error.BadKeep;
+@@ -56,12 +76,19 @@ pub const Store = struct {
+         st.pos[slot] = x.at;
+     }
+ 
+-    /// A pass on `slot` from `from` rewrites its rows past it: the states that need them go (their ids stay, stale).
++    /// A pass on `slot` from `from` rewrites its rows past it: the states that need them go (their ids stay, stale)
++    /// and the prompt cache is notified immediately so no zombie entries remain (destruction still waits for borrowers).
+     pub fn overwrite(s: *Store, slot: usize, from: usize) void {
+         var it = s.map.valueIterator();
+-        while (it.next()) |x| if (x.slot == slot and x.at > from) if (x.buf) |*b| {
+-            b.free();
+-            x.buf = null;
++        while (it.next()) |x| if (x.slot == slot and x.at > from) {
++            if (x.buf) |*b| {
++                b.free();
++                x.buf = null;
++            }
++            if (x.saved) |saved| {
++                x.saved = null;
++                if (s.on_expire) |cb| cb.call(cb.ctx, saved);
++            }
+         };
+     }
+ 
+@@ -134,3 +161,53 @@ test "kept: a state at 1M holds 40 sliding layers' rings of a slot, not the glob
+     // 40 layers x K and V x 4 key heads x 3,072 slots x 128 x 2 B = 240 MiB, plus the conv states
+     try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 7));
+ }
++
++test "kept: overwrite fires on_expire once per invalidated snapshot without touching earlier marks or other slots" {
++    const Rec = struct {
++        seen: [8]*anyopaque = undefined,
++        len: usize = 0,
++        fn cb(ctx: *anyopaque, saved: *anyopaque) void {
++            const r: *@This() = @ptrCast(@alignCast(ctx));
++            r.seen[r.len] = saved;
++            r.len += 1;
++        }
++    };
++    var rec: Rec = .{};
++    var store: Store = .{ .gpa = std.testing.allocator, .on_expire = .{ .ctx = &rec, .call = Rec.cb } };
++    defer store.deinit();
++
++    var s1: u8 = 1;
++    var s2: u8 = 2;
++    var s3: u8 = 3;
++    var s4: u8 = 4;
++    try store.map.put(store.gpa, 101, .{ .slot = 0, .at = 64, .buf = null });
++    try store.map.put(store.gpa, 102, .{ .slot = 0, .at = 128, .buf = null });
++    try store.map.put(store.gpa, 103, .{ .slot = 0, .at = 256, .buf = null });
++    try store.map.put(store.gpa, 201, .{ .slot = 1, .at = 256, .buf = null });
++    store.bindSaved(101, &s1);
++    store.bindSaved(102, &s2);
++    store.bindSaved(103, &s3);
++    store.bindSaved(201, &s4);
++    try std.testing.expectEqual(@as(?usize, 0), store.slotOf(102));
++    try std.testing.expectEqual(@as(?usize, 1), store.slotOf(201));
++
++    // Overwrite slot 0 from position 64: expires 102 (at=128) and 103 (at=256), preserves 101 (at=64) and slot 1's 201.
++    store.overwrite(0, 64);
++    try std.testing.expectEqual(@as(usize, 2), rec.len);
++    const has_s2 = rec.seen[0] == @as(*anyopaque, &s2) or rec.seen[1] == @as(*anyopaque, &s2);
++    const has_s3 = rec.seen[0] == @as(*anyopaque, &s3) or rec.seen[1] == @as(*anyopaque, &s3);
++    try std.testing.expect(has_s2 and has_s3);
++
++    // Second overwrite from 0 expires 101 once and NEVER double-fires 102 or 103.
++    store.overwrite(0, 0);
++    try std.testing.expectEqual(@as(usize, 3), rec.len);
++    try std.testing.expectEqual(@as(*anyopaque, &s1), rec.seen[2]);
++
++    // Repeating overwrite(0, 0) is a complete no-op; dropping 201 removes it before any slot-1 overwrite.
++    store.overwrite(0, 0);
++    try std.testing.expectEqual(@as(usize, 3), rec.len);
++    store.drop(201);
++    try std.testing.expect(store.slotOf(201) == null);
++    store.overwrite(1, 0);
++    try std.testing.expectEqual(@as(usize, 3), rec.len);
++}
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index c9b3a027d..40b6d2535 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -173,7 +173,14 @@ pub const Lanes = struct {
+         const w = self.x.e.states.where(k.id);
+         if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or w.?.slot != slot) {
+             s.reuse_failed = true;
+-            s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at) error.SnapshotOutOfStep else error.SnapshotStale;
++            s.reuse_error = if (k.at == 0 or k.at >= len)
++                error.SnapshotNotPrefix
++            else if (k.at != s.reuse.at)
++                error.SnapshotOutOfStep
++            else if (w != null and w.?.slot != slot)
++                error.SnapshotElsewhere
++            else
++                error.SnapshotStale;
+             return null;
+         }
+         s.cached = k.at;
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 1df37c4dc..07f42bda7 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -287,9 +287,16 @@ pub fn snap_save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaq
+     const k = try own.gpa.create(follow.Kept);
+     errdefer own.gpa.destroy(k);
+     k.* = try own.lanes.x.save(at);
++    own.e.states.bindSaved(k.id, k);
+     return k;
+ }
+ 
++/// Bind (or clear with null) the prompt-cache expiry callback fired when `kept.Store.overwrite` invalidates a state.
++pub fn snap_bind_expire(ptr: *anyopaque, ctx: ?*anyopaque, call: ?*const fn (*anyopaque, *anyopaque) void) void {
++    const own: *Owned = @ptrCast(@alignCast(ptr));
++    own.e.states.on_expire = if (ctx != null and call != null) .{ .ctx = ctx.?, .call = call.? } else null;
++}
++
+ /// A restore outside a prompt pass would leave the other rank behind: states resume inside it (Lanes.resumeFrom).
+ pub fn snap_restore(ptr: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) anyerror!void {
+     _ = ptr;
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 82fcbefbb..a9ee50f31 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -65,6 +65,7 @@ pub const Host = struct { // One loaded model behind the lane host: everything t
+     startup: []u8 = &.{},
+     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
+     store: ?*api.prompt_cache.Store = null, // kept Nemotron states; null when the budget is 0
++    unbind_expire: ?struct { target: *anyopaque, call: *const fn (*anyopaque, ?*anyopaque, ?*const fn (*anyopaque, *anyopaque) void) void } = null,
+     kv: kv_pages.Watch = .{}, // what the load ledger hears of the KV pool (cuda_kv_pool.zig)
+     kv_count: ?*@import("core").kv_pool.Pool = null, // the paged pool the lane host's ledger admits (#1943)
+     kv_plan: ?@import("cuda_ledger.zig").Plan = null, // the KV ledger's budget and cost, read by the lane host
+@@ -413,6 +414,18 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+             h.store = null;
+         }
+         try kv_pages.store(F, store, loaded, kept); // its snapshot slots, before a disk probe takes one
++        if (comptime @hasDecl(F, "snap_bind_expire")) {
++            F.snap_bind_expire(loaded.target, store, struct {
++                fn f(ctx: *anyopaque, saved: *anyopaque) void {
++                    @as(*pc.Store, @ptrCast(@alignCast(ctx))).expired(saved);
++                }
++            }.f);
++            h.unbind_expire = .{ .target = loaded.target, .call = F.snap_bind_expire };
++        }
++        errdefer if (h.unbind_expire) |u| {
++            u.call(u.target, null, null);
++            h.unbind_expire = null;
++        };
+         h.store = store;
+         if (o.learn_conversations) if (o.learn) |root| {
+             if (F == nemotron.native) try cuda_disk.attach(a, io, &g.ctx, o, root, kernels, loaded, store) else if (F == @import("glm_cuda").native) try @import("cuda_glm_disk.zig").attach(a, io, &g.ctx, o, root, kernels, loaded, store);
+diff --git a/zig/src/native/cuda_host_close.zig b/zig/src/native/cuda_host_close.zig
+index abb75a7d5..41872874c 100644
+--- a/zig/src/native/cuda_host_close.zig
++++ b/zig/src/native/cuda_host_close.zig
+@@ -9,6 +9,7 @@ pub fn close(h: anytype) void {
+     h.cfg.deinit(h.gpa);
+     if (h.recording) |r| r.free(h.gpa);
+     failed_load.closeEntry(if (h.gpu) |g| &g.ctx else null) catch {};
++    if (h.unbind_expire) |u| u.call(u.target, null, null);
+     if (h.store) |s| kv_pages.closeStore(h.gpa, s);
+     if (h.prompts) |x| x.close(); // its pages back to the pool before the family frees the pool
+     if (h.slide) |s| h.slide_free.?(h.gpa, s);
+-- 
+2.43.0
+

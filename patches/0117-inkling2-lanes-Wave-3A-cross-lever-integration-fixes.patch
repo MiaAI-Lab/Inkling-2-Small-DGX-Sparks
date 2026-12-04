@@ -1,0 +1,267 @@
+From e478503059da0fde9f1c4bed6041c461dfa14638 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 23:37:05 +0500
+Subject: [PATCH 113/115] inkling2, lanes: Wave 3A cross-lever integration
+ fixes (CoW x prefill_many/mixed, async-RoCE gating, max_new=0 bypass)
+
+---
+ zig/src/core/lanes/drafted.zig               |   6 +-
+ zig/src/families/inkling2/cow_cache_test.zig | 120 +++++++++++++++++++
+ zig/src/families/inkling2/engine.zig         |  16 ++-
+ zig/src/families/inkling2/forward_test.zig   |   7 ++
+ zig/src/families/inkling2/lanes.zig          |   2 +-
+ 5 files changed, 142 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index 89f6ae4cf..5b4df9ceb 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -175,7 +175,7 @@ pub const Drafted = struct {
+     fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
+         const x = self(ptr);
+         const step = x.target.vtable.prefill_step.?;
+-        if (!s.drafts) return step(x.target.ptr, s, max_rows);
++        if (!s.drafts or s.max_new == 0) return step(x.target.ptr, s, max_rows);
+         errdefer x.dropStream(s);
+         const done = try step(x.target.ptr, s, max_rows);
+         if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
+@@ -203,7 +203,7 @@ pub const Drafted = struct {
+         }
+         x.absorbs.clearRetainingCapacity();
+         for (ss) |s| {
+-            if (!s.drafts) {
++            if (!s.drafts or s.max_new == 0) {
+                 opened_n += 1;
+                 continue;
+             }
+@@ -265,7 +265,7 @@ pub const Drafted = struct {
+                 lane.tree_first = null;
+             }
+         };
+-        if (!s.drafts) return done;
++        if (!s.drafts or s.max_new == 0) return done;
+         errdefer x.dropStream(s);
+         if (!x.lanes.contains(s)) {
+             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+diff --git a/zig/src/families/inkling2/cow_cache_test.zig b/zig/src/families/inkling2/cow_cache_test.zig
+index f191b8e16..80a3c1152 100644
+--- a/zig/src/families/inkling2/cow_cache_test.zig
++++ b/zig/src/families/inkling2/cow_cache_test.zig
+@@ -688,3 +688,123 @@ test "tp_warm: chunk-boundary yield stops before broadcasting next chunk and pre
+     }
+     _ = ink_lanes;
+ }
++
++test "cow_cache x prefill_many: 2 concurrent slots sharing 40K partial-tail prefix are CoW-isolated on Rank 0 and Follower" {
++    const gpa = std.testing.allocator;
++    FakeDriver.reset();
++    var d = FakeDriver.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const c = testConfig();
++    const kv_heads: usize = 2; // TP=4
++    const conv_bytes: usize = 48 * 2 * 3 * (kv_heads * 128 + 4608) * 4;
++
++    // Two ranks: Rank 0 (leader) and Rank 1 (follower) running identical CoW + prefill_many sequences.
++    var st0 = try initTestState(gpa, &d, &c, 4, 256, 1024, kv_heads, true);
++    defer st0.deinit();
++    var store0: kept.Store = .{ .gpa = gpa };
++    defer store0.deinit();
++
++    var st1 = try initTestState(gpa, &d, &c, 4, 256, 1024, kv_heads, true);
++    defer st1.deinit();
++    var store1: kept.Store = .{ .gpa = gpa };
++    defer store1.deinit();
++
++    // Seed a shared 40500-token prefix (39 full pages 0..38 + partial tail page 39 with 564 tokens) on slot 0, save as detached snap 42, release slot 0.
++    const prefix_len: usize = 40500;
++    inline for (.{ .{ &st0, &store0 }, .{ &st1, &store1 } }) |pair| {
++        const st = pair[0];
++        const store = pair[1];
++        st.slot_active[0] = true;
++        try st.ensureWritablePages(&d, stream, 0, 0, prefix_len + engine.window_rows, store);
++        st.pos[0] = prefix_len;
++        try store.save(&d, stream, &c, st, 0, 42, prefix_len, conv_bytes);
++        st.slot_active[0] = false;
++        st.freeSlotPages(0);
++    }
++    const snap_tail_phys: usize = @intCast(store0.map.get(42).?.pages[39]);
++    try std.testing.expectEqual(@as(u32, 1), st0.page_refs[snap_tail_phys]);
++
++    // Batch BOTH slots (slot 0 and slot 1) resuming the SAME detached snap 42 in a single prefill_many RPC!
++    var tok_a: [500]u32 = undefined;
++    var tok_b: [600]u32 = undefined;
++    for (0..tok_a.len) |i| tok_a[i] = @intCast(1000 + i);
++    for (0..tok_b.len) |i| tok_b[i] = @intCast(2000 + i);
++    var firsts: [2]u32 = undefined;
++    const parts = [_]engine.PromptPart{
++        .{ .slot = 0, .ids = &tok_a, .start = prefix_len, .total_len = prefix_len + tok_a.len, .from = 42, .first = &firsts[0] },
++        .{ .slot = 1, .ids = &tok_b, .start = prefix_len, .total_len = prefix_len + tok_b.len, .from = 42, .first = &firsts[1] },
++    };
++
++    // Wire round-trip via follow.encodePrefillMany -> follow.decodePrefillMany (verifying follower receives identical parts).
++    var wire: [follow.batch_meta_max + 2048]u32 = undefined;
++    const payload = try follow.encodePrefillMany(&parts, &wire);
++    var dec_buf: [engine.max_shared]follow.DecodedPromptPart = undefined;
++    const decoded = try follow.decodePrefillMany(parts.len, payload, &dec_buf);
++    try std.testing.expectEqual(@as(usize, 2), decoded.len);
++
++    // Execute Engine.prefillMany Phase 1 (restore all) + Phase 2 (ensureWritablePages all) on Rank 0 and Follower.
++    FakeDriver.clearCopies();
++    // Rank 0
++    for (parts) |p| {
++        const w = store0.where(p.from).?;
++        try std.testing.expect(w.detached and w.at == p.start);
++        try store0.restore(&d, stream, &c, &st0, p.slot, p.from);
++        st0.slot_active[p.slot] = true;
++        store0.overwrite(p.slot, p.start);
++    }
++    // After Phase 1, both slots share snap 42's tail page -> refcount == 3 (snap + slot 0 + slot 1).
++    try std.testing.expectEqual(@as(u32, 3), st0.page_refs[snap_tail_phys]);
++    for (parts) |p| {
++        try st0.ensureWritablePages(&d, stream, p.slot, p.start, p.total_len + engine.window_rows, &store0);
++    }
++    // Exactly 32 D2D copies per slot = 64 D2D copies on Rank 0 for the two partial tail pages.
++    try std.testing.expectEqual(@as(usize, 64), FakeDriver.copy_count);
++
++    // Follower (Rank 1) runs identically from decoded wire payload.
++    FakeDriver.clearCopies();
++    for (decoded) |p| {
++        const w = store1.where(p.from).?;
++        try std.testing.expect(w.detached and w.at == p.start);
++        try store1.restore(&d, stream, &c, &st1, p.slot, p.from);
++        st1.slot_active[p.slot] = true;
++        store1.overwrite(p.slot, p.start);
++    }
++    for (decoded) |p| {
++        try st1.ensureWritablePages(&d, stream, p.slot, p.start, p.total_len + engine.window_rows, &store1);
++    }
++    try std.testing.expectEqual(@as(usize, 64), FakeDriver.copy_count);
++
++    // Verify strict CoW isolation:
++    // 1. Pages 0..38 remain shared read-only with refcount == 3 across both slots + snap 42.
++    for (0..39) |pg| {
++        try std.testing.expectEqual(slotRow(&st0, 0)[pg], slotRow(&st0, 1)[pg]);
++        try std.testing.expectEqual(@as(u32, 3), st0.page_refs[@intCast(slotRow(&st0, 0)[pg])]);
++    }
++    // 2. Tail page 39 is CoW-isolated to distinct exclusive pages for slot 0 and slot 1; snap 42's tail page is untouched (ref==1)!
++    const s0_tail: usize = @intCast(slotRow(&st0, 0)[39]);
++    const s1_tail: usize = @intCast(slotRow(&st0, 1)[39]);
++    try std.testing.expect(s0_tail != snap_tail_phys);
++    try std.testing.expect(s1_tail != snap_tail_phys);
++    try std.testing.expect(s0_tail != s1_tail);
++    try std.testing.expectEqual(@as(u32, 1), st0.page_refs[snap_tail_phys]);
++    try std.testing.expectEqual(@as(u32, 1), st0.page_refs[s0_tail]);
++    try std.testing.expectEqual(@as(u32, 1), st0.page_refs[s1_tail]);
++
++    // 3. Bit-exact parity between Rank 0 and Follower (Rank 1).
++    try std.testing.expectEqualSlices(i32, st0.page_table_host, st1.page_table_host);
++    try std.testing.expectEqualSlices(u32, st0.page_refs, st1.page_refs);
++    try std.testing.expectEqual(st0.free_pages, st1.free_pages);
++
++    // 4. Exact refcount cleanup when both slots release and snapshot drops.
++    inline for (.{ .{ &st0, &store0 }, .{ &st1, &store1 } }) |pair| {
++        const st = pair[0];
++        const store = pair[1];
++        for ([_]usize{ 0, 1 }) |sl| {
++            st.slot_active[sl] = false;
++            st.freeSlotPages(sl);
++        }
++        store.dropWithState(42, st);
++        try std.testing.expectEqual(@as(usize, 256), st.free_pages);
++        try verifyRefcounts(st);
++    }
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index af91e3b45..17a188980 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -565,12 +565,13 @@ pub const Engine = struct {
+             if (p.total_len + window_rows >= e.capacity) return error.PromptTooLong;
+             if (p.from != 0) {
+                 const w = e.states.where(p.from) orelse return error.SnapshotStale;
+-                if (w.at != p.start or w.slot != p.slot) return error.BadChunk;
++                if (w.at != p.start or (!w.detached and w.slot != p.slot)) return error.BadChunk;
+             } else if (p.start != 0) return error.BadChunk;
+             total_rows += p.ids.len;
+         }
+         if (total_rows == 0 or total_rows > e.pass_rows) return error.BadChunk;
+ 
++        // Phase 1: restore/clear every slot first so CoW LRU eviction on an earlier item cannot evict a later item's snapshot.
+         for (parts) |p| {
+             if (p.from != 0) {
+                 try e.bind(p.slot);
+@@ -579,7 +580,10 @@ pub const Engine = struct {
+                 try st.clearSlot(&e.c, e.d, p.slot, e.stream);
+             }
+             e.states.overwrite(p.slot, p.start);
+-            try st.ensurePages(p.slot, p.total_len + window_rows, &e.states);
++        }
++        // Phase 2: CoW-isolate writable pages from p.start onward for every item before any KV writes.
++        for (parts) |p| {
++            try st.ensureWritablePages(e.d, e.stream, p.slot, p.start, p.total_len + window_rows, &e.states);
+         }
+         try st.syncPageTable(e.stream);
+ 
+@@ -642,7 +646,7 @@ pub const Engine = struct {
+         if (pf_ids.len == 0 or pf_start + pf_ids.len > pf_total or pf_total + window_rows >= e.capacity) return error.BadChunk;
+         if (pf_from != 0) {
+             const w = e.states.where(pf_from) orelse return error.SnapshotStale;
+-            if (w.at != pf_start or w.slot != pf_slot) return error.BadChunk;
++            if (w.at != pf_start or (!w.detached and w.slot != pf_slot)) return error.BadChunk;
+         } else if (pf_start != 0 and pf_start != st.pos[pf_slot]) return error.BadChunk;
+ 
+         var items: [max_shared + 1]fw.Item = undefined;
+@@ -662,7 +666,7 @@ pub const Engine = struct {
+         if (total_rows > e.pass_rows) return error.BadChunk;
+         items[parts.len] = .{ .slot = pf_slot, .ids = @ptrCast(pf_ids) };
+ 
+-        for (parts) |p| try st.ensurePages(p.slot, st.pos[p.slot] + p.ids.len + window_rows, &e.states);
++        // Phase 1: restore/clear pf_slot before any ensureWritablePages so decode LRU eviction cannot evict pf_from.
+         if (pf_from != 0) {
+             try e.bind(pf_slot);
+             try e.restoreState(pf_from);
+@@ -670,7 +674,9 @@ pub const Engine = struct {
+             try st.clearSlot(&e.c, e.d, pf_slot, e.stream);
+         }
+         e.states.overwrite(pf_slot, pf_start);
+-        try st.ensurePages(pf_slot, pf_start + pf_ids.len + window_rows, &e.states);
++        // Phase 2: CoW-isolate writable pages for every decode window and the prefill slot before any KV writes.
++        for (parts) |p| try st.ensureWritablePages(e.d, e.stream, p.slot, st.pos[p.slot], st.pos[p.slot] + p.ids.len + window_rows, &e.states);
++        try st.ensureWritablePages(e.d, e.stream, pf_slot, pf_start, pf_start + pf_ids.len + window_rows, &e.states);
+         try st.syncPageTable(e.stream);
+ 
+         for (parts) |p| if (p.ids.len > 1) try e.backupSlot(p.slot);
+diff --git a/zig/src/families/inkling2/forward_test.zig b/zig/src/families/inkling2/forward_test.zig
+index 0c07b2fc8..81b810ff1 100644
+--- a/zig/src/families/inkling2/forward_test.zig
++++ b/zig/src/families/inkling2/forward_test.zig
+@@ -164,6 +164,13 @@ test "forward: canAsyncRoce gating enforces prefill >2048, TF_INKLING2_ASYNC_ROC
+     tp_g.fast = null; // TF_ROCE=0 fallback
+     try std.testing.expect(!f.canAsyncRoce(p8192));
+     tp_g.fast = &g_roce;
++    // Disabled for multi-item prefill_many (ni > 1) and piggybacked decode_items > 0 (Lever #3 x Lever #5 invariant)
++    var p_many = p8192;
++    p_many.ni = 4;
++    try std.testing.expect(!f.canAsyncRoce(p_many));
++    f.decode_items = 1;
++    try std.testing.expect(!f.canAsyncRoce(p8192));
++    f.decode_items = 0;
+     f.exchange = .local;
+     try std.testing.expect(!f.canAsyncRoce(p8192));
+ }
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index ff8b5f895..f311263ff 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -298,7 +298,7 @@ pub const Lanes = struct {
+         if (!self.x.e.prefill_many_on) return false;
+         if (ss.len < 2 or ss.len > engine.max_shared) return false;
+         for (ss, 0..) |s, i| {
+-            if (s.images.len > 0 or s.prompt_logprobs != null or s.isCancelled()) return false;
++            if (s.images.len > 0 or s.prompt_logprobs != null or s.isCancelled() or s.yields()) return false;
+             const len = s.prompt().len;
+             if (len == 0 or len + max_rows >= self.x.e.capacity) return false;
+             if (self.lanes.contains(s)) return false;
+-- 
+2.43.0
+

@@ -1,0 +1,182 @@
+From ae18f86fe6cded9da0f6a7fab50f50e7a3bdabd9 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 22:07:59 +0500
+Subject: [PATCH 106/115] inkling2, native: TP-safe background warm_turns with
+ chunk-boundary yield (TF_TP_WARM)
+
+---
+ zig/src/core/lanes/drafted.zig       |  4 ++--
+ zig/src/families/inkling2/lanes.zig  | 32 ++++++++++++++++++++++++++--
+ zig/src/families/inkling2/native.zig |  4 ++++
+ zig/src/native/cuda.zig              |  5 +++--
+ zig/src/native/cuda_snaps.zig        |  9 ++++++++
+ zig/src/platform/environment.zig     |  1 +
+ zig/src/server/warm.zig              |  2 +-
+ 7 files changed, 50 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index b5c4bf12a..a6b3dce27 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -159,7 +159,7 @@ pub const Drafted = struct {
+     /// The target's prompt pass, then the drafter absorbs its rows but the last; a later failure releases both.
+     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
+         const x = self(ptr);
+-        if (s.drafts) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
++        if (s.drafts and s.max_new > 0) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
+             try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+             try x.drafter.open(s);
+             x.lanes.putAssumeCapacity(s, .{});
+@@ -167,7 +167,7 @@ pub const Drafted = struct {
+             return streamed(x.target.ptr, s, x.drafter.taps(), .{ .ptr = x, .take = take });
+         };
+         try x.target.prefill(s);
+-        if (!s.drafts) return;
++        if (!s.drafts or s.max_new == 0) return;
+         errdefer x.dropStream(s);
+         try x.lanes.ensureUnusedCapacity(x.gpa, 1); // before open: a stream opened is always one the wrapper releases
+         try x.drafter.open(s);
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index f1eec2710..84861e30e 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -206,15 +206,37 @@ pub const Lanes = struct {
+     }
+ 
+     fn prefillWith(self: *Lanes, s: *lanes.Stream, sink: ?be.FeatureSink) anyerror!void {
++        // Check cancel/yield before claiming a slot or waking sleeping TP followers.
++        if (s.isCancelled()) return error.Cancelled;
++        if (s.yields()) return error.Yielded;
+         const from = try self.opening(s);
+         var at: usize = if (from) |r| r.at else 0;
+         var resume_id: ?u64 = if (from) |r| r.id else null;
+         const keeps = !self.lanes.getPtr(s).?.pictures;
++        var progressed = false;
+         var rows: usize = engine.prompt_rows;
+         while (true) : (at += rows) {
++            // Rank 0 decides cancel/yield BEFORE broadcasting Kind.chunk so all TP ranks stay in exact lockstep.
++            if (s.isCancelled()) {
++                if (progressed and keeps) s.keepInterruptedPrefill(@intCast(at));
++                if (!progressed) s.cached = 0;
++                return error.Cancelled;
++            }
++            if (s.yields()) {
++                if (progressed and keeps) s.keepInterruptedPrefill(@intCast(at));
++                if (!progressed) s.cached = 0;
++                return error.Yielded;
++            }
+             if (resume_id == null and keeps) mark(s, at);
+             rows = self.passRows(s, at);
+-            const done = try self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled });
++            const done = self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled }) catch |err| {
++                if (err == error.Cancelled) {
++                    if (progressed and keeps) s.keepInterruptedPrefill(@intCast(at));
++                    if (!progressed) s.cached = 0;
++                }
++                return err;
++            };
++            progressed = true;
+             s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+             if (sink) |k| {
+                 const end = @min(s.prompt().len, at + rows);
+@@ -259,7 +281,13 @@ pub const Lanes = struct {
+     }
+ 
+     fn cancelPrefillFn(ptr: *anyopaque, s: *lanes.Stream) !void {
+-        const l = of(ptr).lanes.getPtr(s) orelse return;
++        const self = of(ptr);
++        const l = self.lanes.getPtr(s) orelse return;
++        if (l.fill) |at| if (!l.pictures and at > 0) {
++            if (self.x.bind(l.slot)) |_| {
++                if (self.x.e.pos() == at) s.keepInterruptedPrefill(@intCast(at));
++            } else |_| {}
++        };
+         l.fill = null;
+     }
+ 
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 067615bdc..ea9999bb0 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -24,6 +24,10 @@ pub const prompt_rows: u32 = engine.prompt_rows;
+ pub const snap_lookahead: u32 = 0;
+ pub const snap_cut_invariant = true;
+ pub const snap_fork = true;
++/// Background reply prefill waits 150 ms for quiet before waking followers; safe across TP=2/TP=4 ranks because
++/// rank 0 checks cancel/yield before every `follow.Leader.chunk` broadcast and releases slots in lockstep.
++pub const warm_quiet: u64 = 150 * std.time.ns_per_ms;
++pub const tp_warm_safe: bool = true;
+ pub const window_rows: u32 = engine.window_rows;
+ pub const explains_open = true;
+ /// --drafter: the checkpoint folder (its mtp.safetensors, DSpark) or the .safetensors file itself; rank 0 runs it.
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index a9ee50f31..7a845aa6a 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -405,7 +405,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         const image: ?*const pc.rows.Image = if (F == nemotron.native) &cuda_disk.image else if (F == @import("glm_cuda").native) &@import("cuda_glm_disk.zig").image else if (comptime cuda_disk.keptDisk(F)) |K| &K.image else null;
+         const copies: pc.Snapshots = .{ .ptr = loaded.target, .vtable = &snaps.Snaps(F, image).vtable };
+         var rules = snaps.passRules(F, @import("cuda_startup.zig").rows(F, loaded));
+-        if (o.tp != 1) rules.warm = .off; // no warm passes across ranks: the cache keeps as without warm turns
++        const multi_rank = o.tp != 1 or (if (@hasField(@TypeOf(loaded), "peer_room")) loaded.peer_room != null else false);
++        if (!snaps.tpWarmEnabled(F, multi_rank)) rules.warm = .off; // disable warm passes on multi-rank engines unless family is TP-warm-safe and TF_TP_WARM=1
+         store.* = pc.Store.init(gpa, copies, rules, if (@hasDecl(F, "snap_slots")) cache else try snaps.cacheBudget(F, loaded.target, cache));
+         errdefer {
+             const disk = store.disk;
+@@ -488,7 +489,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         .decode_share = o.decode_share,
+         .default_decode_share = 0.25, // #3397: shares long fills only (past Share.default_arm_rows); short prompts keep main's cells
+         .prompt_cache_capacity = cache_capacity,
+-        .warm_turns = if (h.store) |s| s.rules.warm != .off else false, // a family's warm_quiet on one rank
++        .warm_turns = if (h.store) |s| s.rules.warm != .off else false, // a family's warm_quiet (enabled on multi-rank when tp_warm_safe and TF_TP_WARM=1)
+         .logprobs = served.backend.vtable.first_row != null,
+         .prompt_logprobs = served.backend.vtable.prompt_rows,
+         .penalties = served.backend.penalties,
+diff --git a/zig/src/native/cuda_snaps.zig b/zig/src/native/cuda_snaps.zig
+index 7e8382f68..af079ae3f 100644
+--- a/zig/src/native/cuda_snaps.zig
++++ b/zig/src/native/cuda_snaps.zig
+@@ -26,6 +26,15 @@ pub fn warmQuiet(comptime F: type) u64 {
+     return if (@hasDecl(F, "warm_quiet")) F.warm_quiet else 0;
+ }
+ 
++/// Whether `F` may run background `warm_turns` across ranks (`TF_TP_WARM`, default 1).
++/// Only families that declare `tp_warm_safe = true` (rank-0 cancel/yield checked before every TP chunk broadcast)
++/// run warm passes when `multi_rank` is true; all other families keep `rules.warm = .off` across ranks.
++pub fn tpWarmEnabled(comptime F: type, multi_rank: bool) bool {
++    if (!multi_rank) return true;
++    if (!(@hasDecl(F, "tp_warm_safe") and F.tp_warm_safe)) return false;
++    return @import("sys").environment.read(bool, "TF_TP_WARM", true) catch true;
++}
++
+ /// Native CUDA families own their grid, independently of the server's template chunk starts.
+ pub fn passRules(comptime F: type, prompt_rows: u32) api.prompt_cache.Rules {
+     var rules = cacheRules(F);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 71b57b783..83aeba7ff 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -258,6 +258,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
+     .{ .name = "TF_INKLING2_KV_SHARE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: detached CoW refcounted paged prefix sharing across slots when TF_INKLING2_GLOBAL_POOL_TOKENS > 0; 0: legacy slot-bound snapshots; unset or blank is 1)" },
++    .{ .name = "TF_TP_WARM", .scope = .cuda, .also = .inkling2, .kind = .flag, .forms = "0 or 1 (1: allow TP-safe CUDA families to run background warm_turns across ranks; 0: disable warm_turns on multi-rank engines; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+diff --git a/zig/src/server/warm.zig b/zig/src/server/warm.zig
+index 427635a32..2d34aef09 100644
+--- a/zig/src/server/warm.zig
++++ b/zig/src/server/warm.zig
+@@ -77,7 +77,7 @@ fn start(srv: *Server, input: chat.Input, sent: Value, reasoning: ?[]const u8, t
+     if (prompt.len == 0 or (srv.info.context_window > 0 and prompt.len >= srv.info.context_window)) return;
+     const system_len = prompt_mod.systemPrefixLen(srv, &cx, .{ .array = warm_prompt.messages }, input.tools, prompt, thinking, effort);
+     // its states count as the reply's request's: they supersede none of that turn's own until a later turn does
+-    p.request = .{ .prompt = prompt, .max_tokens = 0, .background = true, .born = @intCast(prompt_len), .history_len = @intCast(prompt.len), .rewind_len = if (pictures != null or clips != null) 0 else @intCast(prompt_mod.rewindLen(srv, &cx, .{ .array = warm_prompt.messages }, input.messages.array.len, input.tools, prompt, thinking, effort)), .chunks = try srv.chunks.request(a, prompt, system_len), .decode_spans = try prompt_mod.replySpans(srv, &cx, prompt) };
++    p.request = .{ .prompt = prompt, .max_tokens = 0, .drafts = false, .background = true, .born = @intCast(prompt_len), .history_len = @intCast(prompt.len), .rewind_len = if (pictures != null or clips != null) 0 else @intCast(prompt_mod.rewindLen(srv, &cx, .{ .array = warm_prompt.messages }, input.messages.array.len, input.tools, prompt, thinking, effort)), .chunks = try srv.chunks.request(a, prompt, system_len), .decode_spans = try prompt_mod.replySpans(srv, &cx, prompt) };
+     if (pictures) |x| {
+         p.request.images = x.images;
+         p.request.cache_key = x.cache_key;
+-- 
+2.43.0
+

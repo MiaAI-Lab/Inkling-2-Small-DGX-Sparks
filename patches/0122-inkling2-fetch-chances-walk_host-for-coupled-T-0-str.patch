@@ -1,0 +1,95 @@
+From 4d67bf7f01d156c8bb2acc6302ac7335bc8a5b5e Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 01:15:17 +0500
+Subject: [PATCH] inkling2: fetch chances/walk_host for coupled T>0 streams and
+ size filtered topk_pairs gather to B (Lever #1, 0118)
+
+---
+ zig/src/families/inkling2/dspark.zig | 40 +++++++++++++++-------------
+ 1 file changed, 22 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 2945a3ab4..d50094c44 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1179,6 +1179,16 @@ pub const Drafter = struct {
+         return true;
+     }
+ 
++    fn shouldFetchChances(chances_on: bool, tr: bool, coupled_sample: bool, items: []const dr.Hold) bool {
++        if (!chances_on) return false;
++        if (tr) return true;
++        for (items) |item| {
++            const sampled = if (item.sampling) |sm| sm.temperature > 0 else false;
++            if (!sampled or coupled_sample) return true;
++        }
++        return false;
++    }
++
+     fn sanitizeChance(p32: f32) f64 {
+         if (std.math.isNan(p32)) return 0.0;
+         return std.math.clamp(@as(f64, p32), 0.0, 1.0);
+@@ -1914,7 +1924,8 @@ pub const Drafter = struct {
+                 b.add(x.topk_parts);
+                 try go(if (x.phi_q4) x.k.vocab4_topk else x.k.vocab8_topk, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                 if (x.split) |sp| {
+-                    const mine = x.topk_pairs + sp.rank * topk_pair_bytes;
++                    const shard_bytes = B * @sizeOf(DsparkShardTopK);
++                    const mine = x.topk_pairs + sp.rank * shard_bytes;
+                     var tl: cuda.Args = .{};
+                     tl.add(x.picks);
+                     tl.add(x.sums);
+@@ -1928,11 +1939,11 @@ pub const Drafter = struct {
+                     tl.add(@as(u64, 0));
+                     tl.add(@as(i32, block));
+                     try go(x.k.topk_local, x.s, .{ .x = @intCast(B) }, 256, &tl);
+-                    try sp.group.allGather(x.s, mine, x.topk_pairs, topk_pair_bytes);
++                    try sp.group.allGather(x.s, mine, x.topk_pairs, shard_bytes);
+                     var tj: cuda.Args = .{};
+                     tj.add(x.topk_pairs);
+                     tj.add(@as(i32, @intCast(sp.world)));
+-                    tj.add(@as(i32, max_batch));
++                    tj.add(@as(i32, @intCast(B)));
+                     tj.add(x.walk_sample_meta);
+                     tj.add(x.walks);
+                     tj.add(if (x.chances_on) x.chance_dev else @as(u64, 0));
+@@ -2121,21 +2132,7 @@ pub const Drafter = struct {
+             const t0: ?u64 = if (tr) @import("lanes.zig").clockNs() else null;
+             try x.encodeBatch(batch[0..nb]);
+             try x.walkBatch(batch[0..nb]);
+-            // Sampled streams (temperature > 0) never use chancesFn; skip sync + D2H when no item in the batch needs chances.
+-            var need_chances = false;
+-            if (x.chances_on) {
+-                if (tr) {
+-                    need_chances = true;
+-                } else {
+-                    for (items[at..][0..nb]) |item| {
+-                        const sampled = if (item.sampling) |sm| sm.temperature > 0 else false;
+-                        if (!sampled) {
+-                            need_chances = true;
+-                            break;
+-                        }
+-                    }
+-                }
+-            }
++            const need_chances = shouldFetchChances(x.chances_on, tr, x.coupled_sample, items[at..][0..nb]);
+             if (need_chances) {
+                 const hb = x.hold_host.?.bytes;
+                 const chance_bytes = nb * block * 4;
+@@ -2317,6 +2314,13 @@ test "dspark: stochastic chancesFn chains calibrated coupled probabilities and g
+     // When coupled sampling is disabled, T > 0 drafts are greedy against stochastic target -> chancesFn returns false.
+     d.coupled_sample = false;
+     try std.testing.expect(!try Drafter.chancesFn(&d, &s, &got));
++
++    // holdFn must fetch chances + walk_host for coupled T > 0 streams (and skip only uncoupled T > 0).
++    const sampled_hold = [_]dr.Hold{.{ .stream = &s, .pending = 1, .position = 2, .depth = 4, .sampling = s.sampling }};
++    try std.testing.expect(Drafter.shouldFetchChances(true, false, true, &sampled_hold));
++    try std.testing.expect(!Drafter.shouldFetchChances(true, false, false, &sampled_hold));
++    try std.testing.expect(Drafter.shouldFetchChances(true, true, false, &sampled_hold));
++    try std.testing.expect(!Drafter.shouldFetchChances(false, true, true, &sampled_hold));
+ }
+ 
+ /// tf_ink2s_better's order: the greater value, the lower id among equals.
+-- 
+2.43.0
+
