@@ -141,13 +141,17 @@ MAX_TOKENS="${MAX_TOKENS:-32768}"
 # -0.9 to -2.3% at T=0.7/1.0; cold prefill 1.5-9% slower and a 4.1 instead of 7.1 GiB prompt cache. DRAFTS=0 for
 # long-prompt or many-concurrent-sampled loads. TP=4: off (Phase 4B: +8.5% 1x T=0, ties or loses 0.5-2.5% at T=0.7 and 4x).
 if [[ "$TP" == 2 ]]; then DRAFTS="${DRAFTS:-1}"; else DRAFTS="${DRAFTS:-0}"; fi
-# L2 staging (0018) and the next layer's q prefetch (0014) help single-row decode only (measured at TP=2 only, so TP=4 keeps
-# both off). Phase 12, s28 TP=2: DRAFTS=0 1x
-# prose 28.33 -> 28.91 (stage) -> 30.57 (+ 0019's merged grid, now the engine default) -> 30.77 (+ q prefetch); with
-# DRAFTS=1 staging costs 2-3% (code 44.00 -> 43.05, count 69.48 -> 67.21), so both stay off there. Hints only: same bits.
-if [[ "$TP" == 2 && "$DRAFTS" == 0 ]]; then
-  export TF_INKLING2_L2_STAGE="${TF_INKLING2_L2_STAGE:-1}"
-  export TF_INKLING2_L2_PREFETCH="${TF_INKLING2_L2_PREFETCH:-1}"
+# L2 staging (0018), the next layer's q prefetch (0014) and the grouped decode grid swap (0030) are engine defaults
+# since 0093. Phase 12, s28 TP=2: DRAFTS=0 1x prose 28.33 -> 28.91 (stage) -> 30.57 (+ 0019's merged grid, now the
+# engine default) -> 30.77 (+ q prefetch); with DRAFTS=1 staging then cost 2-3% (code 44.00 -> 43.05, count 69.48 ->
+# 67.21). 0093, on 0001-0089 (+ 2 local counter patches) at DRAFTS=1, greedy prose, 1x on token-identical reps:
+# stage +1.1/+1.3%, swap +0.9/+0.9%, both +2.2%, q prefetch alone +0.4% (all three together not measured; code and
+# count not re-measured). Measured at TP=2 only, so TP=4 keeps all three off. Hints and CTA order only: the same bits
+# claimed.
+if [[ "$TP" != 2 ]]; then
+  export TF_INKLING2_L2_STAGE="${TF_INKLING2_L2_STAGE:-0}"
+  export TF_INKLING2_L2_PREFETCH="${TF_INKLING2_L2_PREFETCH:-0}"
+  export TF_INKLING2_EXL3_DEC_SWAP="${TF_INKLING2_EXL3_DEC_SWAP:-0}"
 fi
 # The depth rule's verify costs with drafts, measured on this cluster (TF_INKLING2_VERIFY_TRACE=1, distinct prompts):
 # a lone stream's window ms by rows, and a shared forward's ms by total rows. Without them it drafts full blocks in

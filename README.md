@@ -167,6 +167,89 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 
 - **Prompt cache stops resuming after an image enters a chat (`resumed at 0, kept 0` with frozen counters):** Fixed in patch `0089` (`inkling2/lanes.zig` previously disabled resume and keep whenever `s.images.len > 0`; `cache_images.zig` already keys kept states by each image's exact `(at, tokens, gh, gw, hash)`, so image-bearing conversations now resume and keep safely and skip re-encoding already-cached images). Patch `0088` also logs any unexpected lookup errors in `lane_stream.kept()`.
 
+## Research directions (TP=2)
+
+Where optimisation time is most likely to pay next on two DGX Sparks (GB10), TP=2, ranked. The shares come from one
+nsys capture of both ranks (2026-12; engine `0001`–`0089` plus two local instrumentation patches, `0093`'s flags off,
+`DRAFTS=1`, greedy prose). Tracing
+inflates kernel times, so read the shares, not the ms; the ranks agree to within 1%. An untraced x1 round is ~42 ms.
+"dsv41" is a sibling DeepSeek V4.1 TensorFold recipe on the same two GB10s; its patch numbers are its own. Inkling has
+no indexer, compressor or Engram, so those dsv41 levers do not transfer.
+
+| x1 decode, a round | share | note |
+| --- | ---: | --- |
+| EXL3 grouped decode experts (`dec_1_si` 245 µs, `dec_1` 195 µs a layer) | 39.5% | 50% at x4; not yet priced in GB/s |
+| 8-bit projections (`q8_tc_set` 189 µs, o 73 µs a layer; head 2.05 ms a round) | 31.0% | ~195–226 GB/s |
+| attention (prep, `attn_db4`, `rel_table`, `merge4`) | 7.6% | |
+| DSpark drafter (`q4_tc_m1` 126 µs) | 7.1% | 0.8% at x4 |
+| RoCE all-reduces (2 a layer, ~21 µs each) | 4.4% | latency-bound small messages |
+| router (`tf_ink2_route`, 44.6 µs a layer) | 4.1% | 3.5 MB at ~79 GB/s |
+
+The GPU is busy 99.2% of the decode window and 99.7% of a 32K prefill. In a 32K prefill the EXL3 prompt experts are
+44.6% and `roce_allreduce_bf16` is 15.6% (922 calls, ~2.2 ms each), serial with compute.
+
+0. **Settle `0093` (L2 staging, q prefetch, decode grid swap).** *Ceiling:* in dsv41, turning its forward L2 prefetch
+   off cost 5.6–6.3% of a x1 round (2.2–2.5% at x4); here staging plus the swap measured +2.2%. *Evidence:* see `0093`'s
+   header; `L2_PREFETCH` is the weak one (+0.4%). *dsv41:* its paced-prefetch budget sweep (0283) found 8 and 32 MiB
+   worse on the forward than 16 MiB (+2.9%, +1.3%), and on GB10 a concurrent prefetch stream cut GPU reads by 13–30%;
+   `L2_PREFETCH` takes half the 24 MB L2. *First:* the same-bits checks with the flags on; then all three against
+   stage + swap on prose, code and count, at `DRAFTS=1` and `DRAFTS=0`. *Kill:* code or count regress at `DRAFTS=1`
+   (Phase 12's result): go back to gating in `scripts/config.sh`.
+1. **EXL3 grouped decode experts.** *Ceiling:* the largest share, but only the gap to the DRAM roof is recoverable by
+   kernel work. *Evidence:* the swap's +0.9% from CTA order alone hints at access-pattern slack; per-call time grows
+   245 → 351 µs (`dec_1_si`) from x1 to x4. *dsv41:* routed MoE decode reached 221–222 GB/s, 94–96% of GB10's
+   231–236 GB/s scattered-read roof, so its notes say MoE work "starts with per-layer bytes rather than more launch
+   fusion"; a hot-expert L2 prefetch lost 9.9% greedy, and its kernel-pattern sweep (0290–0292) stayed parked, untimed,
+   for that reason. *First:* price `dec_1_si` and `dec_1`: bytes a call (experts
+   touched × bits) over the traced time, against 231–236 GB/s. *Kill:* at ≥90% of the roof only fewer bytes (bits
+   per weight, a model-side choice) moves it.
+2. **Prefill all-reduce overlap (prefill only).** *Ceiling:* ≤15.6% of a 32K prefill. *Evidence:* serial in the trace.
+   The engine's overlap modes (`MOE_PIPE`, `MOE_HALF`) never engage while the RoCE BF16 path is on, and
+   `TF_INKLING2_ROCE_AR_BF16=0` does not boot: `CUDA_ERROR_ILLEGAL_ADDRESS` while the DSpark drafter loads (2 of 2
+   tries, root cause unknown). *dsv41:* its prefill gather overlap (0183) lost 0.8% at 32K, and its NCCL knob screen
+   found nothing beyond `NCCL_MAX_CTAS=4` (+0.8% prefill). Overlap on GB10 shares one DRAM bus. *First:* boot
+   `ROCE_AR_BF16=0` with `DRAFTS=0` to see whether the crash is drafter-specific; once it boots, A/B the NCCL exchange
+   alone, `+MOE_PIPE` and `+MOE_HALF` against RoCE BF16 (a different reduction, so not the same bits). *Kill:* no
+   overlapped arm beats serial RoCE BF16.
+3. **Decode all-reduce latency.** *Ceiling:* ≤4.4% at x1. *Evidence:* ~21 µs a call, two a layer; rank 0 spends
+   2.29 ms a round in RoCE collectives and rank 1 1.94 ms, so part may be waiting on the other rank. *dsv41:* a standalone
+   two-rank RDMA ring gather (width 5120) measured 9.4 µs + 1.16 µs a row; a different op, so read it as an order of
+   magnitude for the floor. *First:* time the two all-reduce kernels standalone at decode rows and width, against
+   their in-trace time. *Kill:* standalone ≈ in-trace and near ~10 µs.
+4. **A row-batched router kernel.** *Ceiling:* ≤4.1%. *Evidence:* the router runs at ~36% of bandwidth. A
+   microbenchmark (below) shows its cost climbing ~3 µs a row because each row re-reads the weights; a kernel that
+   reads them once for all of a verify's rows would keep each row's bits. But production's call is 44.6 µs at x1 and
+   46.6 µs at x4, which the microbenchmark (11.7 µs hot, 23.4 µs cold at 1 row) does not reproduce. *dsv41:* its GB10
+   rule of thumb: 2 µs a layer is ~0.2% of a round, under the A/B floor. *First:* count rows per router call in
+   production and reproduce 44.6 µs offline (cold weights, side-stream L2 traffic). *Kill:* production time flat in
+   rows.
+5. **Drafter and acceptance.** *Ceiling:* the drafter is 7.1% of a x1 round (~9% by the engine's round counters),
+   0.8% at x4. Acceptance (accepted/drafted ~0.39, ~1.7 tokens a round) scales everything but is policy, not kernels.
+   *Evidence:* `TF_INKLING2_DSPARK_CALIB=1` lost 4.3% (17.5% fewer tokens a round at 27% higher acceptance). *dsv41:*
+   drafter-head L2 prefetch (0282) cut its pass 4.2% (~0.3–0.4% of a round here); its Markov cache (0281) has no analogue
+   (DSpark here has no token table); its row-rejection probe (M3) was closed at AUC 0.62–0.65; its round-row sweep found
+   32 neutral and 48 −10%. *First:* price `q4_tc_m1` in GB/s. *Kill:* at the roof.
+
+**Ruled out:** host gaps and launch latency (99.2% busy; dsv41's device-side accept, 0124, and PDL, 0126, were
+within ±0.5% on decode); NCCL environment knobs (dsv41 screen); `TF_INKLING2_DSPARK_CALIB` (−4.3%).
+
+**Backlog: route at C = 4608 (`TF_INKLING2_ROUTE_FIXED`, would-be `0092`, not in `patches/`).** A
+`tf_ink2_route_c4608` with the column loop's trip count fixed (4608 columns, 144 a lane) so it unrolls; each lane's
+columns, order and multiply-add are unchanged. Gate on GB10 (the engine's glue nvcc flags): byte-equal to
+`tf_ink2_route` (scores, picks, weights) at rows 1–28 for both input scales, but at most ~1.5 µs a call faster, hot
+or cold (≤0.07 ms of a ~42 ms round, under the A/B floor), so it was never run end to end. Parked in favour of item 4.
+
+| rows | hot route / c4608 µs | cold route / c4608 µs |
+| ---: | ---: | ---: |
+| 1 | 11.7 / 11.1 | 23.4 / 22.1 |
+| 8 | 28.5 / 28.5 | 30.4 / 30.5 |
+| 28 | 79.9 / 81.5 | 83.8 / 84.2 |
+
+**Measuring decode A/Bs here.** Greedy x1 output is not restart-deterministic on this deployment: controls take one to
+three token trajectories a rep, with round counts that differ by ±1–3%. Compare a flagged rep only with controls that
+produced the same token sha at that rep (the controls agree to ≤0.25% there); whole-arm medians mix the flag with the
+trajectory.
+
 ## Credits
 
 ### MiaAI-Lab
