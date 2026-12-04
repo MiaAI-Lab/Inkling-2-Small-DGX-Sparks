@@ -274,6 +274,14 @@ MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo on; else echo off; fi; }
 
+# CPUSET: the CPUs every rank's container may run on (docker --cpuset-cpus). Empty (the default): the host's whole set.
+# On a GB10 the Cortex-X925 cores are 5-9 (8 MB L3 cluster) and 15-19 (16 MB L3 cluster, cpu_capacity 1017-1024); the
+# A725s (0-4, 10-14, cpu_capacity 718-731) are the slow ones, so CPUSET=15-19 keeps the engine's host threads on the
+# fastest cores of the wide-L3 cluster. A host without those CPUs refuses the start (docker: invalid --cpuset-cpus).
+# scripts/cores.sh moves the IRQs it can off those cores and holds the performance governor. On two Sparks that already
+# had the performance governor and isolcpus=managed_irq, pinning changed decode by nothing past the noise: hygiene.
+CPUSET="${CPUSET-}"
+
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-inkling2-small}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-small-tf}"
 LOG_DIR="${LOG_DIR:-$HOME/.cache/tensorfold-inkling2-small/logs}"
