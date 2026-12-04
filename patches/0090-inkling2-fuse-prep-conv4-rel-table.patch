@@ -1,0 +1,266 @@
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 1b222decd..1ed03ef6b 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -310,6 +310,148 @@ extern "C" __global__ void tf_ink2_prep_conv4(TF_INK2_PREP_ARGS, __half* __restr
+     ink2::prepConvRow<false, true>(TF_INK2_PREP_PASS, nullptr, nullptr, ksc, vsc, cp, pt, max_pages);
+ }
+ 
++// Fused decode/verify int4 K/V short-conv + Q/rel/KV prep4 + rel_table in one dependent launch (128 threads/CTA).
++// Exact 0-ULP parity with tf_ink2_prep_conv4 + tf_ink2_rel_table across r=1..32, sliding and global (paged or ring).
++// Grid layout: [0..n_rel_blks) tile proj[16][32] in smem & compute rel_out + tab;
++//              [n_rel_blks..n_rel_blks+n_q_blks) compute rotated q_out (4 heads/CTA);
++//              [n_rel_blks+n_q_blks..) walk each stream's K/V conv + kv4 store (4 warps/CTA).
++extern "C" __global__ void __launch_bounds__(128) tf_ink2_prep_conv4_rel(
++    TF_INK2_PREP_ARGS, int rows, __half* __restrict__ ksc4, __half* __restrict__ vsc4,
++    const ink2::ConvPrep cp, const int* __restrict__ pt, int max_pages,
++    const uint16_t* __restrict__ proj, uint16_t* __restrict__ tab) {
++    using namespace ink2;
++    tf_pdl::enter();
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int rel_rg = (rows + 3) >> 2;
++    const int n_rel_blks = 32 * rel_rg;
++    const int q_pairs = rows * heads;
++    const int n_q_blks = (q_pairs + 3) >> 2;
++    const int bid = static_cast<int>(blockIdx.x);
++
++    if (bid < n_rel_blks) {
++        __shared__ float sp[kRel][32];
++        const int dtile = bid & 31;
++        const int rg = bid >> 5;
++        const int r_lo = rg * 4;
++        const int r_hi = min(rows, r_lo + 4);
++        const int d0 = dtile * 32;
++        if (tid < 64) {
++            const int j = tid >> 2;
++            const int c8 = (tid & 3) * 8;
++            const uint4 u = __ldg(reinterpret_cast<const uint4*>(proj + j * kExtent + d0 + c8));
++            const uint32_t w[4] = {u.x, u.y, u.z, u.w};
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                sp[j][c8 + 2 * k]     = bf(static_cast<uint16_t>(w[k] & 0xffffu));
++                sp[j][c8 + 2 * k + 1] = bf(static_cast<uint16_t>(w[k] >> 16));
++            }
++        }
++        __syncthreads();
++        const int total = (r_hi - r_lo) * heads;
++        for (int pair = warp; pair < total; pair += 4) {
++            const int row = r_lo + pair / heads;
++            const int h = pair % heads;
++            const size_t rh = static_cast<size_t>(row) * heads + h;
++            const int pos = rpos[row];
++            const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
++            float rv = lane < kRel ? bf(rel_raw[rh * kRel + lane]) * bf(rel_scale[h * kRel + lane]) : 0.0f;
++            const float norm = sqrtf(warpSum(rv * rv));
++            rv *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
++            const uint16_t v16 = global ? tobf(bf(tobf(rv)) * tau) : tobf(rv);
++            if (dtile == 0 && lane < kRel && rel_out) rel_out[rh * kRel + lane] = v16;
++            const float rval = lane < kRel ? bf(v16) : 0.0f;
++            float acc = 0.0f;
++#pragma unroll
++            for (int j = 0; j < kRel; ++j) acc += __shfl_sync(0xffffffffu, rval, j) * sp[j][lane];
++            tab[rh * kExtent + d0 + lane] = tobf(acc);
++        }
++        return;
++    }
++
++    if (bid < n_rel_blks + n_q_blks) {
++        const int qidx = (bid - n_rel_blks) * 4 + warp;
++        if (qidx >= q_pairs) return;
++        const int row = qidx / heads, h = qidx % heads;
++        const int pos = rpos[row];
++        const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
++        const uint2 qv = reinterpret_cast<const uint2*>(q_raw + (static_cast<size_t>(row) * heads + h) * kDim)[lane];
++        const uint2 sv = reinterpret_cast<const uint2*>(q_scale + h * kDim)[lane];
++        float x[4];
++        x[0] = bf(qv.x & 0xffffu) * bf(sv.x & 0xffffu);
++        x[1] = bf(qv.x >> 16)     * bf(sv.x >> 16);
++        x[2] = bf(qv.y & 0xffffu) * bf(sv.y & 0xffffu);
++        x[3] = bf(qv.y >> 16)     * bf(sv.y >> 16);
++        clip(x, qk_clip);
++        if (global) {
++#pragma unroll
++            for (int i = 0; i < 4; ++i) x[i] = bf(tobf(x[i])) * tau;
++        }
++        kv4::hadamard(x, lane);
++        const uint32_t o0 = pack(tobf(x[0]), tobf(x[1]));
++        const uint32_t o1 = pack(tobf(x[2]), tobf(x[3]));
++        reinterpret_cast<uint2*>(q_out + (static_cast<size_t>(row) * heads + h) * kDim)[lane] = make_uint2(o0, o1);
++        return;
++    }
++
++    const int kv_idx = (bid - n_rel_blks - n_q_blks) * 4 + warp;
++    const int kv_per_stream = 2 * kv_heads;
++    const int stream_id = kv_idx / kv_per_stream;
++    if (stream_id >= cp.n_streams) return;
++    const int4 sg = cp.segs[stream_id];
++    if (sg.y <= 0) return;
++    const int local_kv = kv_idx - stream_id * kv_per_stream;
++    const bool key = local_kv < kv_heads;
++    const int h = key ? local_kv : local_kv - kv_heads;
++    const int C = kv_heads * kDim, c0 = h * kDim + lane * 4;
++    const float* in = reinterpret_cast<const float*>(key ? k_raw : v_raw);
++    float* st = (key ? cp.k_state : cp.v_state) + static_cast<size_t>(sg.z) * cp.state_stride;
++    const uint16_t* w = key ? cp.k_w : cp.v_w;
++    const float* dyn = key ? cp.k_dyn : cp.v_dyn;
++    float* hist = key ? cp.k_hist : cp.v_hist;
++    const float4 vh0 = *reinterpret_cast<const float4*>(st + c0);
++    const float4 vh1 = *reinterpret_cast<const float4*>(st + C + c0);
++    const float4 vh2 = *reinterpret_cast<const float4*>(st + 2 * C + c0);
++    float h0[4] = {vh0.x, vh0.y, vh0.z, vh0.w};
++    float h1[4] = {vh1.x, vh1.y, vh1.z, vh1.w};
++    float h2[4] = {vh2.x, vh2.y, vh2.z, vh2.w};
++    for (int t = sg.x; t < sg.x + sg.y; ++t) {
++        const size_t at = static_cast<size_t>(t) * C + c0;
++        const float4 vin = *reinterpret_cast<const float4*>(in + at);
++        if (hist) *reinterpret_cast<float4*>(hist + at) = vin;
++        const float xin_a[4] = {vin.x, vin.y, vin.z, vin.w};
++        float x[4];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int c = c0 + i;
++            const float xin = xin_a[i];
++            float cy;
++            if (dyn) {
++                const float* d = dyn + (static_cast<size_t>(t) * kv_heads + h) * 4;
++                cy = __fadd_rn(__fmul_rn(__fadd_rn(bf(w[c]), d[0]), xin),
++                               __fmul_rn(__fadd_rn(bf(w[C + c]), d[1]), h2[i]));
++                cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(bf(w[2 * C + c]), d[2]), h1[i]));
++                cy = __fadd_rn(cy, __fmul_rn(__fadd_rn(bf(w[3 * C + c]), d[3]), h0[i]));
++                cy = __fdiv_rn(__fadd_rn(cy, xin), 3.0f);
++            } else {
++                const uint2 wu = *reinterpret_cast<const uint2*>(w + static_cast<size_t>(c) * 4);
++                cy = __fadd_rn(__fmul_rn(bf(wu.x & 0xffffu), h0[i]), __fmul_rn(bf(wu.x >> 16), h1[i]));
++                cy = __fadd_rn(cy, __fmul_rn(bf(wu.y & 0xffffu), h2[i]));
++                cy = __fadd_rn(cy, __fmul_rn(bf(wu.y >> 16), xin));
++                cy = __fdiv_rn(__fadd_rn(cy, xin), 2.2360679774997896f);
++            }
++            x[i] = bf(tobf(cy));
++            h0[i] = h1[i];
++            h1[i] = h2[i];
++            h2[i] = xin;
++        }
++        kvRow<false, true>(x, lane, key, h, rpos[t], segs[rseg[t]], kc, vc, ring, qk_clip, eps,
++                           nullptr, nullptr, ksc4, vsc4, kv_heads, pt, max_pages);
++    }
++    *reinterpret_cast<float4*>(st + c0)         = make_float4(h0[0], h0[1], h0[2], h0[3]);
++    *reinterpret_cast<float4*>(st + C + c0)     = make_float4(h1[0], h1[1], h1[2], h1[3]);
++    *reinterpret_cast<float4*>(st + 2 * C + c0) = make_float4(h2[0], h2[1], h2[2], h2[3]);
++}
++
+ // tab[row, head, d] = bf16(rel[row, head, :] . proj[:, d]) for d < 1024, fp32 sums in tap order (rel_logits_proj).
+ // A dependent launch in decode graphs: rel (prep's rows) read coherently after tf_pdl::enter().
+ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* rel, const uint16_t* __restrict__ proj,
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..3dddaa2e5 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1327,18 +1327,25 @@ pub const Forward = struct {
+             lay_i.ring = @intCast(st.ring[@intFromBool(global)]);
+             const rows = rows_by[@intFromBool(global)];
+             const prep: kernels.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = c.log_floor, .alpha = c.log_alpha, .eps = c.eps };
++            // TF_INKLING2_REL_FUSED: a sliding prompt call's attention makes its biases in the tile (the same bits);
++            // decode and verify calls keep the table (47.7 KB smem db4r lowers occupancy on small decode batches)
++            const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
+             if (kernels.convPreps(&f.m.attn, n)) {
+-                // decode-sized calls: the K and V convs inside prep's launch (the same bits, two launches fewer)
+-                try kernels.prepConv(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kf, b.vf, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i), .{ .segs = conv_segs, .n_streams = @intCast(streams), .state_stride = @intCast(3 * kvw), .k_state = cv[0], .v_state = cv[1], .k_w = a.k_conv, .v_w = a.v_conv, .k_dyn = if (global) b.dk else 0, .v_dyn = if (global) b.dv else 0, .k_hist = histAt(hs, i, 0), .v_hist = histAt(hs, i, 1) });
++                const cp: kernels.ConvPrep = .{ .segs = conv_segs, .n_streams = @intCast(streams), .state_stride = @intCast(3 * kvw), .k_state = cv[0], .v_state = cv[1], .k_w = a.k_conv, .v_w = a.v_conv, .k_dyn = if (global) b.dk else 0, .v_dyn = if (global) b.dv else 0, .k_hist = histAt(hs, i, 0), .v_hist = histAt(hs, i, 1) };
++                if (st.cache(i).int4 and rp == null) {
++                    // decode/verify int4 calls without rel_fused: K/V convs + prep4 + rel_table in one launch (0-ULP identical)
++                    try kernels.prepConvRel4(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kf, b.vf, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, a.rel_proj, b.tab, st.cache(i), cp);
++                } else {
++                    // decode-sized calls: the K and V convs inside prep's launch (the same bits, two launches fewer)
++                    try kernels.prepConv(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kf, b.vf, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i), cp);
++                    if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
++                }
+             } else {
+                 try ops.conv(k, s, .{ .hist = histAt(hs, i, 0), .x = b.kf, .state = cv[0], .w = a.k_conv, .dyn = if (global) b.dk else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.kraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams);
+                 try ops.conv(k, s, .{ .hist = histAt(hs, i, 1), .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = if (global) b.dv else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.vraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams);
+                 try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
++                if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             }
+-            // TF_INKLING2_REL_FUSED: a sliding prompt call's attention makes its biases in the tile (the same bits);
+-            // decode and verify calls keep the table (47.7 KB smem db4r lowers occupancy on small decode batches)
+-            const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
+-            if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             const preexp_slab: u64 = if (!f.decode and global and b.exs_body_bytes >= @as(usize, f.shape.kv) * lay_i.chunk * 256) b.exs.body else 0;
+             if (p.stripe == 0) {
+                 try kernels.attendWithSlab(&f.m.attn, s, rows, lay_i, p.stride, b.parts.slots, b.qo, st.cache(i), b.tab, b.parts.o, b.parts.ml, b.sink, b.gate, b.att, rp, preexp_slab);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9ab56821a..6c9c006da 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -151,6 +151,7 @@ pub const Kernels = struct {
+     merge4: cuda.Function,
+     // decode calls: K and V convs fused into prep (TF_INKLING2_DECODE_KV_CONV_PREP), by cache kind
+     prep_conv: [3]cuda.Function, // bf16, fp8, int4
++    prep_conv4_rel: cuda.Function, // int4 prep_conv4 + rel_table in one dependent launch
+     conv_prep: bool,
+     // tf_ink2_attn with each next K/V tile's loads in flight (TF_INKLING2_ATTN_DB), by cache kind: the same bits
+     attn_db: [3]cuda.Function, // bf16 (two cp.async stages, db_shared), fp8, int4 (next codes in registers)
+@@ -192,6 +193,7 @@ pub const Kernels = struct {
+         return .{
+             .sms = @intCast(@max(sms, 1)),
+             .prep_conv = .{ try mod.function("tf_ink2_prep_conv"), try mod.function("tf_ink2_prep_conv8"), try mod.function("tf_ink2_prep_conv4") },
++            .prep_conv4_rel = try mod.function("tf_ink2_prep_conv4_rel"),
+             .conv_prep = try env.read(bool, "TF_INKLING2_DECODE_KV_CONV_PREP", true),
+             .attn_db = .{ attn_db, try mod.function("tf_ink2_attn_db8"), try mod.function("tf_ink2_attn_db4") },
+             .attn_db4r = try mod.function("tf_ink2_attn_db4r"),
+@@ -332,6 +334,34 @@ pub fn prepConv(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, r
+     try goDep(k, k.prep_conv[kind(kv)], s, .{ .x = rows, .y = r.heads + 2 * r.kv_heads }, 32, 0, &a);
+ }
+ 
++/// int4 prepConv + relTable in one dependent launch (same bits as prepConv(int4) followed by relTable).
++pub fn prepConvRel4(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: [4]u64, scales: [2]u64, q: u64, rel: u64, proj: u64, tab: u64, kv: Cache, cp: ConvPrep) !void {
++    if (!convPreps(k, r.rows) or !kv.int4) return error.Inkling2ConvPrep;
++    var a: cuda.Args = .{};
++    for (raw) |v| a.add(v);
++    for (scales) |v| a.add(v);
++    for ([_]u64{ r.pos, r.seg_of, r.segs, q, rel, kv.k, kv.v }) |v| a.add(v);
++    a.add(int(r.heads));
++    a.add(int(r.kv_heads));
++    a.add(int(l.ring));
++    a.add(int(@intFromBool(l.tau)));
++    for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
++    a.add(int(r.rows));
++    addScales(&a, kv);
++    a.add(cp);
++    a.add(kv.page_table);
++    a.add(int(kv.max_pages));
++    a.add(proj);
++    a.add(tab);
++    const rel_rg = (r.rows + 3) / 4;
++    const n_rel_blks = 32 * rel_rg;
++    const q_pairs = r.rows * r.heads;
++    const n_q_blks = (q_pairs + 3) / 4;
++    const kv_warps = @as(u32, @intCast(cp.n_streams)) * 2 * r.kv_heads;
++    const n_kv_blks = (kv_warps + 3) / 4;
++    try goDep(k, k.prep_conv4_rel, s, .{ .x = n_rel_blks + n_q_blks + n_kv_blks }, 128, 0, &a);
++}
++
+ /// A cache's kernel index: bf16, fp8, int4.
+ fn kind(kv: Cache) usize {
+     return if (kv.int4) 2 else if (kv.fp8()) 1 else 0;
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index d325c3a23..56954d29b 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -60,7 +60,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .db = .off };
++    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .prep_conv4_rel = fun.of(&d, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .db = .off };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
+     const l = k.Layer.global(1048576);
+@@ -188,7 +188,7 @@ test "inkling2 kernels: decode attention takes the prefetching kernels by cache
+         }
+     };
+     const x = fun.of(&d, 1);
+-    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .db = .auto, .sms = 48 };
++    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .prep_conv4_rel = fun.of(&d, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .db = .auto, .sms = 48 };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 2, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 2, .last_pos = 70000, .streams = 2 };
+     const l = k.Layer.global(131072);
