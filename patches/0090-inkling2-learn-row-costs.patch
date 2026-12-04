@@ -1,0 +1,53 @@
+From a7776d075541c75cb0d093fda9f25c301e45d1e7 Mon Sep 17 00:00:00 2001
+From: volfco <433045+volfco@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:02:37 -0800
+Subject: [PATCH] 0090 inkling2: TF_INKLING2_LEARN_ROW_COSTS flag wiring
+
+Default off. With TF_INKLING2_LEARN_ROW_COSTS=1 the depth rule prices a shared round's rows from the rounds the
+server has actually run (the core lanes engine's per-width row-cost fit, `learn_row_costs`), seeded from
+TF_INKLING2_SHARED_COSTS. The machinery is already in the engine; this is only the inkling2 wiring and the
+environment.zig rule. Unset or 0: no change. On two GB10s at TP=2 with the shipped cost tables (measured on the same
+hardware), turning it on moved decode, x2/x4 and prefill by noise only; it is for refits after a hardware or config
+change.
+
+---
+ zig/src/families/inkling2/lanes.zig | 3 +++
+ zig/src/platform/environment.zig    | 1 +
+ 2 files changed, 4 insertions(+)
+
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 7605535..d873df7 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -102,6 +102,8 @@ pub const Lanes = struct {
+         _ = self;
+         const lone = costs.read("TF_INKLING2_LONE_COSTS", &costs.lone);
+         const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
++        // dsv41 0143 ported: price shared-round rows from rounds the server has actually run, not only the table
++        const learn = @import("sys").environment.read(bool, "TF_INKLING2_LEARN_ROW_COSTS", false) catch false;
+         // TF_INKLING2_COPY_DRAFTS (opt-in): core's verified context copies, priced against the stream's own plain
+         // rounds; the target verifies every copied token, so greedy output keeps its bits
+         const copies = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false;
+@@ -109,6 +111,7 @@ pub const Lanes = struct {
+             .window_costs = lone,
+             .window_costs_lone = lone.len > 0,
+             .shared_costs = shared,
++            .learn_row_costs = learn,
+             .copy_drafts = copies,
+             .copy_guard = copies,
+             .exact_width = max_rows,
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index cad7d05..9a2a632 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -206,6 +206,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
++    .{ .name = "TF_INKLING2_LEARN_ROW_COSTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the depth rule learns each shared round's per-row cost from the rounds it serves and prices rows with it, seeded from TF_INKLING2_SHARED_COSTS; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAP48_PRENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's tap 48 is the last layer's output before the final mix and norm; unset or blank is 0, the normed row)" },
+-- 
+2.56.1
+
