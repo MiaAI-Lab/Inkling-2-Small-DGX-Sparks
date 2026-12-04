@@ -1,0 +1,128 @@
+diff --git a/zig/src/server/chat_inkling2.zig b/zig/src/server/chat_inkling2.zig
+index df6f3d32c..a7cf2f593 100644
+--- a/zig/src/server/chat_inkling2.zig
++++ b/zig/src/server/chat_inkling2.zig
+@@ -167,8 +167,8 @@ fn bareCalls(g: anytype, result: *native_reply.Result) Allocator.Error!void {
+         return;
+     };
+     if (cut_calls == null) result.content = try policy.parsedContent(g.a, parsed.content);
+-    // numbered as the native calls are, so the whole reply and its stream give the same ids
+-    for (found, 0..) |call, i| if (call == .object) try call.object.put(g.a, "id", .{ .string = try std.fmt.allocPrint(g.a, "call_{d}", .{i}) });
++    // unique fallback ids; openai_calls.attach replaces them with per-request ids.Calls HMAC ids
++    for (found) |call| if (call == .object) try call.object.put(g.a, "id", .{ .string = try @import("ids.zig").make(g.a, "call_", 24) });
+     result.calls = found;
+ }
+ 
+diff --git a/zig/src/server/inkling2_chat_test.zig b/zig/src/server/inkling2_chat_test.zig
+index 80a5636b5..fee6677ee 100644
+--- a/zig/src/server/inkling2_chat_test.zig
++++ b/zig/src/server/inkling2_chat_test.zig
+@@ -208,7 +208,8 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
+     const hf = try HfText.load(a, t.io, fx.path, null, a, &problem);
+     defer hf.deinit();
+     var script: Script = .{ .a = a, .reply = reply, .stride = stride, .lane = lane };
+-    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
++    var tool_key: @import("ids.zig").Key = .of(@import("ids.zig").test_key_text);
++    const srv = try Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false, .tool_id_key = &tool_key }, null);
+     defer srv.deinit();
+     var grammars: Grammars = .{};
+     var tool_grammars: Grammars = .{};
+@@ -336,11 +337,47 @@ test "Inkling 2 reply: repeated blocks and a native JSON tool call agree whole a
+     const got = try probe(arena.allocator(), raw, tools);
+     try t.expectEqualStrings("Check ", got.reasoning);
+     try t.expectEqualStrings("Before After", got.content);
+-    try t.expectEqualStrings("call_0", got.ids);
++    try t.expectEqual(@as(usize, 5 + 24), got.ids.len);
++    try t.expect(std.mem.startsWith(u8, got.ids, "call_"));
++    try t.expect(!std.mem.eql(u8, "call_0", got.ids));
++    for (got.ids[5..]) |ch| try t.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
+     try t.expectEqualStrings("lookup", got.names);
+     try t.expectEqualStrings("{\"q\":\"x\",\"nested\":{\"ok\":true}}", got.arguments);
+ }
+ 
++test "Inkling 2 reply: multi-turn tool calls generate unique per-request ids and never collide on call_0" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const raw_one = "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"first\"}}<|end_message|><|content_model_end_sampling|>";
++    const raw_two = "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"a\"}}<|end_message|>" ++
++        "<|message_model|>lookup<|content_invoke_tool_json|>{\"name\":\"lookup\",\"args\":{\"q\":\"b\"}}<|end_message|><|content_model_end_sampling|>";
++    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]";
++    const turn1 = try run(a, "inkling2", try encodeReply(a, raw_one), tools, false, 1, "\"messages\":[{\"role\":\"user\",\"content\":\"turn 1\"}]", true);
++    const turn1_stream = try run(a, "inkling2", try encodeReply(a, raw_one), tools, true, 2, "\"messages\":[{\"role\":\"user\",\"content\":\"turn 1\"}]", true);
++    try t.expectEqualStrings(turn1.ids, turn1_stream.ids);
++    try t.expectEqual(@as(usize, 29), turn1.ids.len);
++    try t.expect(std.mem.startsWith(u8, turn1.ids, "call_"));
++    try t.expect(!std.mem.eql(u8, "call_0", turn1.ids));
++
++    const req2 = try std.fmt.allocPrint(
++        a,
++        "\"messages\":[{{\"role\":\"user\",\"content\":\"turn 1\"}},{{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{{\"id\":\"{s}\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{\\\"q\\\":\\\"first\\\"}}\"}}}}]}},{{\"role\":\"tool\",\"tool_call_id\":\"{s}\",\"content\":\"ok\"}},{{\"role\":\"user\",\"content\":\"turn 2\"}}]",
++        .{ turn1.ids, turn1.ids },
++    );
++    const turn2 = try run(a, "inkling2", try encodeReply(a, raw_two), tools, false, 1, req2, true);
++    const turn2_stream = try run(a, "inkling2", try encodeReply(a, raw_two), tools, true, 2, req2, true);
++    try t.expectEqualStrings(turn2.ids, turn2_stream.ids);
++    try t.expectEqual(@as(usize, 58), turn2.ids.len); // two distinct 29-byte call_<24hex> ids
++    const id2a = turn2.ids[0..29];
++    const id2b = turn2.ids[29..58];
++    try t.expect(std.mem.startsWith(u8, id2a, "call_"));
++    try t.expect(std.mem.startsWith(u8, id2b, "call_"));
++    try t.expect(!std.mem.eql(u8, turn1.ids, id2a));
++    try t.expect(!std.mem.eql(u8, turn1.ids, id2b));
++    try t.expect(!std.mem.eql(u8, id2a, id2b));
++}
++
+ test "Inkling 2 reply: another model keeps the same token bytes on the previous generic path" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/server/inkling2_fake.zig b/zig/src/server/inkling2_fake.zig
+index 50fc29a65..8a76e2bf8 100644
+--- a/zig/src/server/inkling2_fake.zig
++++ b/zig/src/server/inkling2_fake.zig
+@@ -143,9 +143,13 @@ pub fn expectCall(calls: ?[]Value, index: usize, name: []const u8, arguments: []
+     const all = calls.?;
+     try std.testing.expect(all.len > index);
+     const call = all[index];
+-    var id_buffer: [32]u8 = undefined;
+-    const id = try std.fmt.bufPrint(&id_buffer, "call_{d}", .{index});
+-    try std.testing.expectEqualStrings(id, call.get("id").?.string);
++    const id = call.get("id").?.string;
++    try std.testing.expectEqual(@as(usize, 5 + 24), id.len);
++    try std.testing.expect(std.mem.startsWith(u8, id, "call_"));
++    for (id[5..]) |ch| try std.testing.expect(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'));
++    for (all, 0..) |other, j| if (j != index) {
++        try std.testing.expect(!std.mem.eql(u8, id, other.get("id").?.string));
++    };
+     try std.testing.expectEqualStrings("function", call.get("type").?.string);
+     const function = call.get("function").?;
+     try std.testing.expectEqualStrings(name, function.get("name").?.string);
+diff --git a/zig/src/server/inkling2_reply.zig b/zig/src/server/inkling2_reply.zig
+index 7d3083151..ddca8ddf2 100644
+--- a/zig/src/server/inkling2_reply.zig
++++ b/zig/src/server/inkling2_reply.zig
+@@ -169,7 +169,7 @@ fn finishTool(a: Allocator, payload: []const u8, tools: []const Value, calls: *s
+     try function.put(a, "name", .{ .string = name });
+     try function.put(a, "arguments", .{ .string = try json.stringify(a, arguments, .{ .ascii = false, .compact = true }) });
+     const call = try json.newObject(a);
+-    try call.put(a, "id", .{ .string = try std.fmt.allocPrint(a, "call_{d}", .{calls.items.len}) });
++    try call.put(a, "id", .{ .string = try @import("ids.zig").make(a, "call_", 24) });
+     try call.put(a, "type", .{ .string = "function" });
+     try call.put(a, "function", .{ .object = function });
+     try calls.append(a, .{ .object = call });
+diff --git a/zig/src/server/openai_calls.zig b/zig/src/server/openai_calls.zig
+index 4588f269f..ddd7dd54f 100644
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -18,7 +18,7 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+         reply.content = try r.plan.policy.parsedContent(r.a, reply.content);
+         if (!reply.native_cut_calls) reply.finish_reason = "tool_calls";
+         reply.tool_calls_streamed = false;
+-        return if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls;
++        return try numbered(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls);
+     }
+     const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
+     if (parsed.rejected_envelopes > 0) {
+-- 
+2.43.0
+
