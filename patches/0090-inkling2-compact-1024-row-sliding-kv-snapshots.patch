@@ -1,0 +1,444 @@
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index f298178d5..dcd8c18c4 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -7,23 +7,61 @@ const fw = @import("forward.zig");
+ /// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it).
+ const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
+ 
+-/// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+-pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
++/// Maximum sliding rows a compact snapshot holds: the live sliding window (`c.window`, 1024), clamped to `st.ring[0]`.
++pub fn windowRows(c: *const cfg.Config, st: *const fw.State) usize {
++    if (c.window == 0) return st.ring[0];
++    return @min(@as(usize, c.window), st.ring[0]);
++}
++
++/// Live sliding rows stored for a snapshot at committed length `at`: `min(at, windowRows(c, st))`.
++pub fn compactRows(c: *const cfg.Config, st: *const fw.State, at: usize) usize {
++    return @min(at, windowRows(c, st));
++}
++
++/// Contiguous ring-buffer span decomposition for the `rows` live positions `[at - rows, at) mod ring`.
++/// Span 0 covers `[start0, start0 + len0)`; when the window wraps past `ring`, Span 1 covers `[0, len1)`.
++pub const RingSpans = struct {
++    start0: usize,
++    len0: usize,
++    len1: usize,
++};
++
++pub fn slidingSpans(ring: usize, at: usize, rows: usize) RingSpans {
++    if (rows == 0 or ring == 0) return .{ .start0 = 0, .len0 = 0, .len1 = 0 };
++    std.debug.assert(rows <= ring and rows <= at);
++    const start_ring = (at - rows) % ring;
++    const len0 = @min(rows, ring - start_ring);
++    return .{ .start0 = start_ring, .len0 = len0, .len1 = rows - len0 };
++}
++
++fn codeRowBytes(c: *const cfg.Config, st: *const fw.State) usize {
++    if (st.kv4) return @import("kernels.zig").code4_bytes;
++    return @as(usize, c.head_dim) * @as(usize, if (st.kv8) 1 else 2);
++}
++
++fn scaleRowBytes(st: *const fw.State) usize {
++    if (st.kv4) return @import("kernels.zig").scale4_bytes;
++    return if (st.kv8) 4 else 0;
++}
++
++/// Compact snapshot bytes for `rows` sliding rows per head (plus conv states).
++pub fn bytesForRows(c: *const cfg.Config, st: *const fw.State, rows: usize, conv: usize) u64 {
++    const per_layer: u64 = 2 * @as(u64, st.kv) * rows * (codeRowBytes(c, st) + scaleRowBytes(st));
+     var total: u64 = conv;
+     for (0..c.layers) |i| {
+-        if (c.layer[i] == .sliding) total += 2 * (ringBytes(c, st) + scaleBytes(st));
++        if (c.layer[i] == .sliding) total += per_layer;
+     }
+     return total;
+ }
+ 
+-fn ringBytes(c: *const cfg.Config, st: *const fw.State) usize {
+-    if (st.kv4) return st.kv * st.ring[0] * c.head_dim / 2;
+-    return st.kv * st.ring[0] * c.head_dim * @as(usize, if (st.kv8) 1 else 2);
++/// Worst-case bytes a compact kept state takes on this rank: `min(window, st.ring[0])` live sliding rows per head, then conv states.
++pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
++    return bytesForRows(c, st, windowRows(c, st), conv);
+ }
+ 
+-fn scaleBytes(st: *const fw.State) usize {
+-    if (st.kv4) return st.kv * st.ring[0] * @import("kernels.zig").scale4_bytes;
+-    return if (st.kv8) st.kv * st.ring[0] * 4 else 0;
++/// Exact bytes a compact kept state at committed length `at` allocates: `min(at, window, st.ring[0])` sliding rows, then conv states.
++pub fn bytesAt(c: *const cfg.Config, st: *const fw.State, at: usize, conv: usize) u64 {
++    return bytesForRows(c, st, compactRows(c, st, at), conv);
+ }
+ 
+ /// States by id (the same ids on every rank); each names the slot that holds its global rows.
+@@ -40,9 +78,9 @@ pub const Store = struct {
+     /// The slot's state at `at` copied under `id`.
+     pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
+         if (s.map.contains(id)) return error.BadKeep;
+-        var buf = try cuda.DeviceBuffer.alloc(d, bytes(c, st, conv));
++        var buf = try cuda.DeviceBuffer.alloc(d, bytesAt(c, st, at, conv));
+         errdefer buf.free();
+-        try copy(d, stream, c, st, slot, buf.ptr, true);
++        try copy(d, stream, c, st, slot, at, buf.ptr, buf.len, true);
+         try stream.synchronize();
+         try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf });
+     }
+@@ -52,7 +90,7 @@ pub const Store = struct {
+         const x = s.map.get(id) orelse return error.SnapshotStale;
+         const buf = x.buf orelse return error.SnapshotStale;
+         if (x.slot != slot) return error.SnapshotElsewhere;
+-        try copy(d, stream, c, st, slot, buf.ptr, false);
++        try copy(d, stream, c, st, slot, x.at, buf.ptr, buf.len, false);
+         st.pos[slot] = x.at;
+     }
+ 
+@@ -95,23 +133,57 @@ pub const Store = struct {
+     }
+ };
+ 
+-/// The slot's rings and conv states to (out) or from `buf`, layer after layer.
+-fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, buf: u64, out: bool) !void {
+-    const rb = ringBytes(c, st);
+-    const sb = scaleBytes(st);
+-    var off: u64 = 0;
+-    for (0..c.layers) |i| {
+-        if (c.layer[i] != .sliding) continue;
+-        for ([_]u64{ st.kc[i], st.vc[i] }) |base| {
+-            const src = base + slot * rb;
+-            try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, rb);
+-            off += rb;
++/// Pack (out=true) or unpack (out=false) one sliding KV plane's live window `[at - rows, at) mod ring`
++/// across all `kv` heads using 1 (non-wrapping) or 2 (wrap-around) exact D2D spans per head.
++fn copyPlane(
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    base: u64,
++    slot: usize,
++    kv: usize,
++    ring: usize,
++    row_bytes: usize,
++    spans: RingSpans,
++    buf: u64,
++    off: *u64,
++    out: bool,
++) !void {
++    const head_stride = ring * row_bytes;
++    const slot_base = base + slot * kv * head_stride;
++    const b0 = spans.len0 * row_bytes;
++    const b1 = spans.len1 * row_bytes;
++    for (0..kv) |h| {
++        const head_base = slot_base + h * head_stride;
++        if (b0 > 0) {
++            const ring_ptr = head_base + spans.start0 * row_bytes;
++            try move(d, stream, if (out) buf + off.* else ring_ptr, if (out) ring_ptr else buf + off.*, b0);
++            off.* += b0;
++        }
++        if (b1 > 0) {
++            const ring_ptr = head_base;
++            try move(d, stream, if (out) buf + off.* else ring_ptr, if (out) ring_ptr else buf + off.*, b1);
++            off.* += b1;
+         }
+-        if (st.kv8 or st.kv4) {
+-            for ([_]u64{ st.ks[i], st.vs[i] }) |base| {
+-                const src = base + slot * sb;
+-                try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, sb);
+-                off += sb;
++    }
++}
++
++/// The slot's compact live sliding window (`min(at, window)`) and conv states to (`out=true`) or from (`out=false`) `buf`.
++fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, at: usize, buf: u64, buf_len: usize, out: bool) !void {
++    const rows = compactRows(c, st, at);
++    const spans = slidingSpans(st.ring[0], at, rows);
++    const cb = codeRowBytes(c, st);
++    const sb = scaleRowBytes(st);
++    var off: u64 = 0;
++    if (rows > 0) {
++        for (0..c.layers) |i| {
++            if (c.layer[i] != .sliding) continue;
++            for ([_]u64{ st.kc[i], st.vc[i] }) |base| {
++                try copyPlane(d, stream, base, slot, st.kv, st.ring[0], cb, spans, buf, &off, out);
++            }
++            if (sb > 0) {
++                for ([_]u64{ st.ks[i], st.vs[i] }) |base| {
++                    try copyPlane(d, stream, base, slot, st.kv, st.ring[0], sb, spans, buf, &off, out);
++                }
+             }
+         }
+     }
+@@ -121,16 +193,269 @@ fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *c
+         try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, n);
+         off += n;
+     };
++    if (off != buf_len) return error.BadKeep;
+ }
+ 
+ fn move(d: *const cuda.Driver, stream: cuda.Stream, dst: u64, src: u64, n: usize) !void {
+     try d.check(d.api.cuMemcpyDtoDAsync_v2(dst, src, n, stream.handle), "cuMemcpyDtoDAsync");
+ }
+ 
+-test "kept: a state at 1M holds 40 sliding layers' rings of a slot, not the global rows" {
++test "kept: compact 1024-row sliding snapshots achieve >=4x VRAM reduction over 4096/5120/8192/9216 rings" {
+     var c: cfg.Config = .{};
+     for (0..c.layers) |i| c.layer[i] = if (i % 6 == 5) .global else .sliding;
+-    const st: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ 3072, 1048576 }, .kv = 4 };
+-    // 40 layers x K and V x 4 key heads x 3,072 slots x 128 x 2 B = 240 MiB, plus the conv states
+-    try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 7));
++    try std.testing.expectEqual(@as(u32, 1024), c.window);
++
++    // BF16 at ring=3072: 40 layers x K&V x 4 heads x 1024 rows x 256 B = 80 MiB (vs 240 MiB full ring = 3x).
++    const st_bf16: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ 3072, 1048576 }, .kv = 4 };
++    try std.testing.expectEqual(@as(u64, 80 << 20) + 7, bytes(&c, &st_bf16, 7));
++
++    // KV4 at ring=4096, 5120, 8192, 9216: exact 4x, 5x, 8x, 9x sliding KV reduction.
++    const expected_1024_kv4: u64 = 40 * 2 * 4 * 1024 * (@import("kernels.zig").code4_bytes + @import("kernels.zig").scale4_bytes);
++    for ([_]struct { ring: usize, ratio: u64 }{
++        .{ .ring = 4096, .ratio = 4 },
++        .{ .ring = 5120, .ratio = 5 },
++        .{ .ring = 8192, .ratio = 8 },
++        .{ .ring = 9216, .ratio = 9 },
++    }) |tc| {
++        const st: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ tc.ring, 524288 }, .kv = 4, .kv4 = true };
++        const full_ring_bytes = bytesForRows(&c, &st, tc.ring, 0);
++        const compact_bytes = bytes(&c, &st, 0);
++        try std.testing.expectEqual(expected_1024_kv4, compact_bytes);
++        try std.testing.expectEqual(tc.ratio, full_ring_bytes / compact_bytes);
++        try std.testing.expect(full_ring_bytes >= 4 * compact_bytes);
++        // Sub-window prefix at=512 allocates only 512 rows (half of 1024-row max).
++        try std.testing.expectEqual(expected_1024_kv4 / 2, bytesAt(&c, &st, 512, 0));
++    }
++}
++
++test "kept: compact sliding snapshot save/restore is 0-ULP bit-exact across wrap-around at 512..40000" {
++    const gpa = std.testing.allocator;
++    const HostMem = struct {
++        var alloc_gpa: std.mem.Allocator = undefined;
++        var regions: std.AutoHashMapUnmanaged(u64, []u8) = .empty;
++
++        fn init(a: std.mem.Allocator) void {
++            alloc_gpa = a;
++            regions = .empty;
++        }
++        fn deinit() void {
++            var it = regions.valueIterator();
++            while (it.next()) |s| alloc_gpa.free(s.*);
++            regions.deinit(alloc_gpa);
++        }
++        fn alloc(p: *cuda.abi.DevicePtr, len: usize) callconv(.c) cuda.abi.Result {
++            const slice = alloc_gpa.alloc(u8, @max(len, 1)) catch return 2;
++            @memset(slice, 0);
++            const addr: u64 = @intFromPtr(slice.ptr);
++            regions.put(alloc_gpa, addr, slice) catch {
++                alloc_gpa.free(slice);
++                return 2;
++            };
++            p.* = addr;
++            return 0;
++        }
++        fn free(p: cuda.abi.DevicePtr) callconv(.c) cuda.abi.Result {
++            if (regions.fetchRemove(p)) |kv| alloc_gpa.free(kv.value);
++            return 0;
++        }
++        fn dtod(dst: cuda.abi.DevicePtr, src: cuda.abi.DevicePtr, len: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++            if (len == 0) return 0;
++            const d_ptr: [*]u8 = @ptrFromInt(dst);
++            const s_ptr: [*]const u8 = @ptrFromInt(src);
++            @memcpy(d_ptr[0..len], s_ptr[0..len]);
++            return 0;
++        }
++        fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
++            return 0;
++        }
++        fn driver() cuda.Driver {
++            var d: cuda.Driver = undefined;
++            d.api.cuMemAlloc_v2 = alloc;
++            d.api.cuMemFree_v2 = free;
++            d.api.cuMemcpyDtoDAsync_v2 = dtod;
++            d.api.cuStreamSynchronize = sync;
++            return d;
++        }
++    };
++
++    HostMem.init(gpa);
++    defer HostMem.deinit();
++    var d = HostMem.driver();
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++
++    var c: cfg.Config = .{ .layers = 3, .hidden = 128, .head_dim = 128, .window = 1024 };
++    c.layer[0] = .sliding;
++    c.layer[1] = .global;
++    c.layer[2] = .sliding;
++    const conv_bytes: usize = 3 * 2 * 3 * (2 * 128 + 128) * 4;
++
++    const ats = [_]usize{ 512, 1024, 4096, 5500, 8192, 9216, 9500, 40000 };
++    const configs = [_]struct { ring: usize, kv4: bool, kv8: bool }{
++        .{ .ring = 3072, .kv4 = true, .kv8 = false },
++        .{ .ring = 5120, .kv4 = true, .kv8 = false },
++        .{ .ring = 9216, .kv4 = true, .kv8 = false },
++        .{ .ring = 4096, .kv4 = false, .kv8 = true },
++        .{ .ring = 4096, .kv4 = false, .kv8 = false },
++    };
++
++    for (configs) |cfg_case| {
++        const ring = cfg_case.ring;
++        var st: fw.State = .{
++            .gpa = gpa,
++            .ring = .{ ring, 65536 },
++            .kv = 2,
++            .kv4 = cfg_case.kv4,
++            .kv8 = cfg_case.kv8,
++            .slots = 1,
++        };
++        st.kc = try gpa.alloc(u64, c.layers);
++        st.vc = try gpa.alloc(u64, c.layers);
++        st.ks = try gpa.alloc(u64, c.layers);
++        st.vs = try gpa.alloc(u64, c.layers);
++        st.conv = try gpa.alloc([4]u64, c.layers);
++        st.pos = try gpa.alloc(usize, 1);
++        defer {
++            for (0..c.layers) |i| {
++                if (st.kc[i] != 0) _ = HostMem.free(st.kc[i]);
++                if (st.vc[i] != 0) _ = HostMem.free(st.vc[i]);
++                if (st.ks[i] != 0) _ = HostMem.free(st.ks[i]);
++                if (st.vs[i] != 0) _ = HostMem.free(st.vs[i]);
++                for (0..4) |j| _ = HostMem.free(st.conv[i][j]);
++            }
++            gpa.free(st.kc);
++            gpa.free(st.vc);
++            gpa.free(st.ks);
++            gpa.free(st.vs);
++            gpa.free(st.conv);
++            gpa.free(st.pos);
++        }
++        @memset(st.kc, 0);
++        @memset(st.vc, 0);
++        @memset(st.ks, 0);
++        @memset(st.vs, 0);
++        @memset(st.pos, 0);
++
++        const cb = codeRowBytes(&c, &st);
++        const sb = scaleRowBytes(&st);
++        for (0..c.layers) |i| {
++            if (c.layer[i] == .sliding) {
++                try d.check(HostMem.alloc(&st.kc[i], st.kv * ring * cb), "alloc");
++                try d.check(HostMem.alloc(&st.vc[i], st.kv * ring * cb), "alloc");
++                if (sb > 0) {
++                    try d.check(HostMem.alloc(&st.ks[i], st.kv * ring * sb), "alloc");
++                    try d.check(HostMem.alloc(&st.vs[i], st.kv * ring * sb), "alloc");
++                }
++            }
++            for (0..4) |j| {
++                const n = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
++                try d.check(HostMem.alloc(&st.conv[i][j], n), "alloc");
++            }
++        }
++
++        var store: Store = .{ .gpa = gpa };
++        defer store.deinit();
++
++        const ByteGen = struct {
++            fn val(layer: usize, plane: usize, head: usize, pos: usize, b: usize) u8 {
++                var x: u64 = (layer +% 1) *% 0x9e3779b97f4a7c15;
++                x ^= (plane +% 3) *% 0xbf58476d1ce4e5b9;
++                x ^= (head +% 5) *% 0x94d049bb133111eb;
++                x ^= (pos +% 7) *% 0x2545f4914f6cdd1d;
++                x ^= @as(u64, b) *% 0x100000001b3;
++                return @truncate((x >> 24) ^ x);
++            }
++        };
++
++        for (ats, 1..) |at, id| {
++            const live_fill = @min(at, ring);
++            const start_fill = at - live_fill;
++            for (0..c.layers) |i| {
++                if (c.layer[i] == .sliding) {
++                    const planes = [_]struct { base: u64, rb: usize }{
++                        .{ .base = st.kc[i], .rb = cb },
++                        .{ .base = st.vc[i], .rb = cb },
++                        .{ .base = st.ks[i], .rb = sb },
++                        .{ .base = st.vs[i], .rb = sb },
++                    };
++                    for (planes, 0..) |pl, pi| {
++                        if (pl.rb == 0) continue;
++                        const slot_bytes = st.kv * ring * pl.rb;
++                        const s0_ptr: [*]u8 = @ptrFromInt(pl.base);
++                        @memset(s0_ptr[0..slot_bytes], 0x5A);
++                        for (0..st.kv) |h| {
++                            for (start_fill..at) |pos| {
++                                const r = pos % ring;
++                                const off = (h * ring + r) * pl.rb;
++                                for (0..pl.rb) |b| s0_ptr[off + b] = ByteGen.val(i, pi, h, pos, b);
++                            }
++                        }
++                    }
++                }
++                for (0..4) |j| {
++                    const n = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
++                    const s0_ptr: [*]u8 = @ptrFromInt(st.conv[i][j]);
++                    for (0..n) |b| s0_ptr[b] = ByteGen.val(i, 10 + j, 0, at, b);
++                }
++            }
++            st.pos[0] = at;
++            try store.save(&d, stream, &c, &st, 0, id, at, conv_bytes);
++            const snap = store.map.getPtr(id).?;
++            try std.testing.expectEqual(bytesAt(&c, &st, at, conv_bytes), snap.buf.?.len);
++            // Poison slot 0 completely to prove restore reads exclusively from compact snapshot.
++            for (0..c.layers) |i| {
++                if (c.layer[i] == .sliding) {
++                    for ([_]struct { base: u64, rb: usize }{
++                        .{ .base = st.kc[i], .rb = cb },
++                        .{ .base = st.vc[i], .rb = cb },
++                        .{ .base = st.ks[i], .rb = sb },
++                        .{ .base = st.vs[i], .rb = sb },
++                    }) |pl| {
++                        if (pl.rb == 0) continue;
++                        const s0_ptr: [*]u8 = @ptrFromInt(pl.base);
++                        @memset(s0_ptr[0 .. st.kv * ring * pl.rb], 0xEE);
++                    }
++                }
++                for (0..4) |j| {
++                    const n = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
++                    const s0_ptr: [*]u8 = @ptrFromInt(st.conv[i][j]);
++                    @memset(s0_ptr[0..n], 0xEE);
++                }
++            }
++            st.pos[0] = 0;
++            try store.restore(&d, stream, &c, &st, 0, id);
++            try std.testing.expectEqual(at, st.pos[0]);
++
++            const live_win = compactRows(&c, &st, at);
++            const win_lo = at - live_win;
++            for (0..c.layers) |i| {
++                if (c.layer[i] == .sliding) {
++                    const planes = [_]struct { base: u64, rb: usize }{
++                        .{ .base = st.kc[i], .rb = cb },
++                        .{ .base = st.vc[i], .rb = cb },
++                        .{ .base = st.ks[i], .rb = sb },
++                        .{ .base = st.vs[i], .rb = sb },
++                    };
++                    for (planes, 0..) |pl, pi| {
++                        if (pl.rb == 0) continue;
++                        const s0_ptr: [*]const u8 = @ptrFromInt(pl.base);
++                        for (0..st.kv) |h| {
++                            for (win_lo..at) |pos| {
++                                const r = pos % ring;
++                                const off = (h * ring + r) * pl.rb;
++                                for (0..pl.rb) |b| {
++                                    try std.testing.expectEqual(ByteGen.val(i, pi, h, pos, b), s0_ptr[off + b]);
++                                }
++                            }
++                        }
++                    }
++                }
++                for (0..4) |j| {
++                    const n = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
++                    const s0_ptr: [*]const u8 = @ptrFromInt(st.conv[i][j]);
++                    for (0..n) |b| try std.testing.expectEqual(ByteGen.val(i, 10 + j, 0, at, b), s0_ptr[b]);
++                }
++            }
++            store.drop(id);
++        }
++    }
+ }
