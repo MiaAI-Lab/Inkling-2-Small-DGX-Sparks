@@ -1,0 +1,115 @@
+From 6ec308e1835cde2d29f761af859fd2fd101a19cb Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 02:08:04 +0500
+Subject: [PATCH] inkling2: keep decode/verify >16 and >=128 rows 0-ULP (skip
+ mix_rows_pre_v and chunk grouped EXL3 decode)
+
+---
+ zig/src/families/inkling2/experts.zig |  5 +++++
+ zig/src/families/inkling2/forward.zig | 19 ++++++++++++-------
+ zig/src/families/inkling2/ops.zig     |  8 +++++++-
+ 3 files changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 38337917b..dca062711 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -170,6 +170,11 @@ pub const Kernels = struct {
+         k.mod.unload();
+         k.main.unload();
+     }
++
++    /// True iff grouped decode combine writes direct BF16 (TF_INKLING2_EXL3_COMBINE_BF16=1).
++    pub fn hasCombineBf16(k: *const Kernels) bool {
++        return if (k.fast) |f| f.combine_nd_bf16 != null else false;
++    }
+ };
+ 
+ fn align256(n: usize) usize {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index a97df768b..3dde278c5 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1557,7 +1557,7 @@ pub const Forward = struct {
+             for (0..nb) |j| mix.blocks[j] = b.blocks + j * n * h * 2;
+             mix.norm = l.norms;
+             const pre: ?MixPlan = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.? else null;
+-            try ops.mixWith(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0);
++            try ops.mixWithExact(k, s, mix, if (pre) |pp| pp.at(i, 0) else 0, f.decode);
+             const xq = b.normed;
+             const xk = if (global) b.normed + n * h * 2 else xq;
+             const xv = if (global) b.normed + 2 * n * h * 2 else xq;
+@@ -1725,7 +1725,7 @@ pub const Forward = struct {
+             var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+             for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
+             mm.norm[0] = l.mlp_norm;
+-            try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
++            try ops.mixWithExact(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0, f.decode);
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
+             } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+@@ -1739,18 +1739,23 @@ pub const Forward = struct {
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+             var pending: ?experts.Combine = null;
+             const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
+-            const want_moe_bf16 = !piped and f.canRoceAr(n) and b.expert_rows >= n and l.experts == .exl3;
++            // Decode/verify passes (including wide 128/256-row copy-bursts and conc=4) stay on grouped EXL3 decode
++            // kernels (`w <= b.exs.grouped_rows`, `< prompt_from`) for 0-ULP bit-exactness vs rows=1 decode.
++            const ex_step: usize = if (f.decode and l.experts == .exl3 and b.exs.grouped_rows > 0) @min(b.expert_rows, b.exs.grouped_rows) else b.expert_rows;
++            const want_moe_bf16 = !piped and f.canRoceAr(n) and l.experts == .exl3 and
++                (b.expert_rows >= n or (f.decode and f.m.experts.hasCombineBf16()));
++            const out_elem_bytes: usize = if (want_moe_bf16 and f.decode and f.m.experts.hasCombineBf16()) 2 else 4;
+             var moe_is_bf16 = false;
+             var r0: usize = 0;
+-            while (r0 < n) : (r0 += b.expert_rows) {
+-                const w = @min(b.expert_rows, n - r0);
++            while (r0 < n) : (r0 += ex_step) {
++                const w = @min(ex_step, n - r0);
+                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+                 const sel = r0 * c.topk * 4;
+                 switch (l.experts) {
+                     .exl3 => |ex| if (piped) {
+                         pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
+                     } else if (want_moe_bf16) {
+-                        moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, true, !f.decode);
++                        moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * out_elem_bytes, b.exs, true, !f.decode);
+                     } else {
+                         _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
+                     },
+@@ -1784,7 +1789,7 @@ pub const Forward = struct {
+         for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
+         fm.norm[0] = f.w.norm;
+         const fpre: u64 = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
+-        try ops.mixWith(k, s, fm, fpre);
++        try ops.mixWithExact(k, s, fm, fpre, f.decode);
+         if (f.taps) |t| if (!t.prenorm48) try f.tap(t, b.normed, n, tap_layers.len - 1);
+         if (f.skip_logits or f.defer_head) return; // taps only, or caller runs `runHead` in stripes
+         if (f.logit_spans) |spans| {
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 46dfc1d89..24904cc1d 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -271,13 +271,19 @@ pub fn mixPre(k: *const Kernels, s: cuda.Stream, blk: u64, qs: u64, nqs: usize,
+ /// mix, with `pre` (a device MixPre, 0: none) for a wide call with a query and completed blocks: their rr and scores
+ /// come from tf_ink2_mix_pre (the same bits).
+ pub fn mixWith(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64) !void {
++    return mixWithExact(k, s, m, pre, false);
++}
++
++/// Like `mixWith`, with `exact = true` (decode/verify passes) skipping `mix_rows_pre_v` (18-warp / reversed-partial
++/// accumulation order) so `rows > 16` stays 0-ULP bit-exact with `tf_ink2_mix` / `tf_ink2_mix_cl_c4608` (`rows <= 16`).
++pub fn mixWithExact(k: *const Kernels, s: cuda.Stream, m: MixArgs, pre: u64, exact: bool) !void {
+     if (k.mix_cl_c4608_v2 != null and k.mix_cluster and m.query != 0 and m.c == 4608 and (m.nq == 1 or m.nq == 3) and m.rows <= mix_cl_v2_rows) return mix(k, s, m);
+     if (pre == 0 or !wideMix(@intCast(m.rows)) or m.query == 0 or m.n_blocks == 0) return mix(k, s, m);
+     if (m.c > 10 * 512 or @rem(m.c, 128) != 0) return error.Inkling2MixWidth;
+     var a: cuda.Args = .{};
+     a.add(m);
+     a.add(pre);
+-    if (k.mix_rows_pre_v) |v| if (m.c == 4608 and (m.nq == 1 or m.nq == 3)) {
++    if (!exact) if (k.mix_rows_pre_v) |v| if (m.c == 4608 and (m.nq == 1 or m.nq == 3)) {
+         return go(v[@intFromBool(m.nq == 3)], s, .{ .x = @intCast(m.rows) }, 576, &a);
+     };
+     try go(if (k.mix_rows_pre_c) |f| (if (m.c == 4608) f else k.mix_rows_pre) else k.mix_rows_pre, s, .{ .x = @intCast(m.rows) }, 512, &a);
+-- 
+2.43.0
+

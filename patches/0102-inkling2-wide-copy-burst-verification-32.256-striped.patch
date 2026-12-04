@@ -1,0 +1,1395 @@
+From d8b208abe78feb330cf652b1ededa29256a3291b Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 23:34:03 +0500
+Subject: [PATCH 093/101] inkling2: wide copy-burst verification (32..256),
+ striped logits, NVFP4 guard, and --recall
+
+---
+ zig/src/core/lanes/engine.zig             |   1 +
+ zig/src/core/lanes/recall.zig             |  22 +-
+ zig/src/core/lanes/recall_engine_test.zig | 206 ++++++++++
+ zig/src/core/lanes/windows.zig            |  14 +-
+ zig/src/families/inkling2/dspark.zig      |  20 +-
+ zig/src/families/inkling2/engine.zig      | 448 ++++++++++++++++++----
+ zig/src/families/inkling2/experts.zig     |  20 +-
+ zig/src/families/inkling2/follow.zig      |  14 +-
+ zig/src/families/inkling2/forward.zig     |  37 +-
+ zig/src/families/inkling2/kernels.zig     |   5 +-
+ zig/src/families/inkling2/lanes.zig       |  40 +-
+ zig/src/families/inkling2/native.zig      |  10 +-
+ zig/src/platform/environment.zig          |   5 +-
+ zig/src/platform/environment_test.zig     |   5 +
+ 14 files changed, 712 insertions(+), 135 deletions(-)
+
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index cdd10f432..d0b8d515e 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -334,6 +334,7 @@ pub const Engine = struct {
+                 }
+             }
+             if (s.recall) |r| if (p.kind != .copy) r.noteHead(path.len); // its own rounds: the bar a copy must beat
++            if (p.kind != .copy) s.copy_width = null; // leaving copy mode resets burst width back to first_copy
+         }
+         if (e.trim) |t| if (p.kind != .forced) {
+             const chain = parents.len == 0 or accept.isChain(parents);
+diff --git a/zig/src/core/lanes/recall.zig b/zig/src/core/lanes/recall.zig
+index 6634685d3..0b2e4d01b 100644
+--- a/zig/src/core/lanes/recall.zig
++++ b/zig/src/core/lanes/recall.zig
+@@ -97,8 +97,9 @@ pub const Reader = struct {
+     head: f64 = 2, // tokens the stream's own rounds landed lately: the bar a copy's expected tokens must pass
+     band: usize = 0, // the last copy's band
+     probing: bool = false, // the last copy was a probe
++    last_match: u32 = 0, // matched tokens of the last lookup (0 if none)
+     quiet_until: u64 = 0,
+-    memo: ?u64 = null, // the last ask's context and width, hashed: the same ask again in its round gets the same answer
++    memo: ?u64 = null, // the last ask's context, width and match floor, hashed: the same ask again in its round gets the same answer
+     lookups: u64 = 0,
+     proposals: u64 = 0,
+     proposed: u64 = 0,
+@@ -110,12 +111,19 @@ pub const Reader = struct {
+ 
+     /// The record's continuation of `ctx` (owned until the next call), or empty when it is not expected to pay.
+     pub fn propose(x: *Reader, ctx: []const u32, most: usize, round: u64) []const u32 {
++        return x.proposeMin(ctx, most, x.params.min_match, round);
++    }
++
++    /// Like `propose`, requiring at least `@max(x.params.min_match, min_match)` matching suffix tokens.
++    pub fn proposeMin(x: *Reader, ctx: []const u32, most: usize, min_match: u32, round: u64) []const u32 {
+         if (ctx.len == 0 or most < 2 or round < x.quiet_until) return &.{};
+-        const key = memoKey(ctx, most);
++        const floor = @max(x.params.min_match, min_match);
++        const key = memoKey(ctx, most, floor);
+         if (x.memo) |m| if (m == key) return x.out.items;
+         x.out.clearRetainingCapacity();
+         x.out.ensureTotalCapacity(x.gpa, most) catch return &.{};
+         x.memo = key;
++        x.last_match = 0;
+         x.shared.lock();
+         defer x.shared.unlock();
+         const rates = &x.shared.rates;
+@@ -126,7 +134,8 @@ pub const Reader = struct {
+         }
+         x.lookups += 1;
+         const m = x.shared.record.longest(ctx);
+-        if (m.len < x.params.min_match) return &.{};
++        x.last_match = m.len;
++        if (m.len < floor) return &.{};
+         const got = x.shared.record.copy(m.at, x.out.allocatedSlice()[0..most]);
+         if (got.len < 2) return &.{};
+         const b = Rates.band(m.len);
+@@ -142,9 +151,10 @@ pub const Reader = struct {
+         return x.out.items;
+     }
+ 
+-    /// What a lookup reads of `ctx` (its last max_match ids) and the width asked, hashed.
+-    fn memoKey(ctx: []const u32, most: usize) u64 {
+-        return std.hash.Wyhash.hash(most, std.mem.sliceAsBytes(ctx[ctx.len -| record.max_match..]));
++    /// What a lookup reads of `ctx` (its last max_match ids), the width asked and the match floor, hashed.
++    fn memoKey(ctx: []const u32, most: usize, floor: u32) u64 {
++        const seed: u64 = (@as(u64, most) << 16) ^ @as(u64, floor);
++        return std.hash.Wyhash.hash(seed, std.mem.sliceAsBytes(ctx[ctx.len -| record.max_match..]));
+     }
+ 
+     /// The last copy landed `accepted` of its `proposed` ids; none landed keeps the stream off a few rounds.
+diff --git a/zig/src/core/lanes/recall_engine_test.zig b/zig/src/core/lanes/recall_engine_test.zig
+index 0fb945610..52aad454c 100644
+--- a/zig/src/core/lanes/recall_engine_test.zig
++++ b/zig/src/core/lanes/recall_engine_test.zig
+@@ -283,3 +283,209 @@ test "a priced proposer's copy is taken as it gives it, and its none stands: no
+     try std.testing.expect(!kept_one.recalled);
+     try std.testing.expectEqualSlices(u32, one.out, kept_one.tokens);
+ }
++
++test "wide copy-burst escalates 32->64->128->256 via cross-request Recall, resets on mismatch, and never fires under confident_match=24" {
++    const p = prompt(40, 77);
++    const pat = prompt(600, 1234); // non-periodic 600-token realistic code/prose sequence
++    const total_new: u32 = 540;
++    for ([_]?Sampling{ null, .{ .seed = 42, .temperature = 0.7, .top_k = 20 } }) |sampling| {
++        const cycle: ?usize = if (sampling == null) 0 else null;
++        // Inkling-2 Lever #4 wide copy-burst model config: first_copy_rows=32, exact_width=256, copy_match=24, DSpark drafts=7
++        var burst_cfg = try Config.init(gpa, .{
++            .exact_width = 256,
++            .first_copy_rows = 32,
++            .copy_drafts = true,
++            .copy_guard = false,
++            .copy_match = 24,
++            .copy_first = true,
++            .gpu_tokens = false,
++            .mtp = true,
++            .speculate = true,
++            .speculate_early = false,
++            .drafts = 7,
++            .mtp_step_ms = 0.5,
++            .hidden_rows = true,
++            .batch_rows = 256,
++            .max_streams = 16,
++            .draft_streams = true,
++        }, 256, 255);
++        defer burst_cfg.deinit(gpa);
++
++        // 1. Plain reference (drafts = false; eos=999 > fake.vocab so full 540-token escalation ladder runs)
++        var target_plain: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
++        defer target_plain.deinit();
++        var clock0: fake.FixedClock = .{};
++        var eng0 = Engine.init(gpa, &burst_cfg, target_plain.backend(), clock0.clock());
++        defer eng0.deinit();
++        var s0 = try sm.Stream.init(gpa, .{ .id = "plain", .prompt = &p, .max_new = total_new, .eos = &.{999}, .sampling = sampling, .drafts = false });
++        defer s0.deinit(gpa);
++        try eng0.addStream(&s0);
++        while (eng0.activeCount() > 0) try eng0.step();
++
++        // 2. Novel prose with empty Recall and no >=24 suffix match: every verify window stays <= 8 rows (zero regression)
++        var shared = try newShared();
++        defer shared.record.deinit();
++        {
++            var target_novel: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
++            defer target_novel.deinit();
++            var clock_n: fake.FixedClock = .{};
++            var eng_n = Engine.init(gpa, &burst_cfg, target_novel.backend(), clock_n.clock());
++            defer eng_n.deinit();
++            var prop_n = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++            defer prop_n.deinit();
++            var r_n: recall.Reader = .{ .gpa = gpa, .shared = &shared };
++            defer r_n.deinit();
++            // Seed a short 18-token match (< confident_match 24): must NOT trigger a Recall copy burst
++            var short_seg: [28]u32 = undefined;
++            @memcpy(short_seg[0..18], p[p.len - 18 ..]);
++            @memcpy(short_seg[18..28], s0.emitted()[0..10]);
++            try shared.record.add(&short_seg);
++            var s_n = try sm.Stream.init(gpa, .{
++                .id = "novel",
++                .prompt = &p,
++                .max_new = 40,
++                .eos = &.{999},
++                .sampling = sampling,
++                .drafts = true,
++                .proposer = prop_n.proposer(),
++                .recall = &r_n,
++            });
++            defer s_n.deinit(gpa);
++            var widths_n: std.ArrayList(usize) = .empty;
++            defer widths_n.deinit(gpa);
++            try eng_n.addStream(&s_n);
++            while (eng_n.activeCount() > 0) {
++                try eng_n.step();
++                try widths_n.append(gpa, target_novel.last_rows);
++            }
++            try std.testing.expectEqualSlices(u32, s0.emitted()[0..40], s_n.emitted());
++            try std.testing.expectEqual(@as(u64, 0), r_n.proposals);
++            for (widths_n.items) |w_rows| try std.testing.expect(w_rows <= 8);
++        }
++
++        // 3. Cross-request Recall with >= 24-token match: escalates 32 -> 64 -> 128 -> 256 rows and matches plain bit-for-bit!
++        try remember(&shared, &p, s0.emitted());
++        {
++            var target_burst: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
++            defer target_burst.deinit();
++            var clock_b: fake.FixedClock = .{};
++            var eng_b = Engine.init(gpa, &burst_cfg, target_burst.backend(), clock_b.clock());
++            defer eng_b.deinit();
++            var prop_b = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++            defer prop_b.deinit();
++            var r_b: recall.Reader = .{ .gpa = gpa, .shared = &shared };
++            defer r_b.deinit();
++            var s_b = try sm.Stream.init(gpa, .{
++                .id = "burst",
++                .prompt = &p,
++                .max_new = total_new,
++                .eos = &.{999},
++                .sampling = sampling,
++                .drafts = true,
++                .proposer = prop_b.proposer(),
++                .recall = &r_b,
++            });
++            defer s_b.deinit(gpa);
++            var widths_b: std.ArrayList(usize) = .empty;
++            defer widths_b.deinit(gpa);
++            try eng_b.addStream(&s_b);
++            while (eng_b.activeCount() > 0) {
++                try eng_b.step();
++                try widths_b.append(gpa, target_burst.last_rows);
++            }
++            try std.testing.expectEqualSlices(u32, s0.emitted(), s_b.emitted());
++            // Verify exact adaptive ladder 32 -> 64 -> 128 -> 256 appeared in verify windows
++            try std.testing.expect(widths_b.items.len >= 4);
++            try std.testing.expectEqual(@as(usize, 32), widths_b.items[0]);
++            try std.testing.expectEqual(@as(usize, 64), widths_b.items[1]);
++            try std.testing.expectEqual(@as(usize, 128), widths_b.items[2]);
++            try std.testing.expectEqual(@as(usize, 256), widths_b.items[3]);
++            try std.testing.expect(s_b.rounds <= 6);
++            try std.testing.expect(r_b.accepted >= 500);
++        }
++
++        // 4. Mid-burst mismatch resets burst width back to 32 (and leaving copy mode resets copy_width = null)
++        var corrupted = try gpa.dupe(u32, s0.emitted());
++        defer gpa.free(corrupted);
++        corrupted[40] = (corrupted[40] + 1) % 90; // force mismatch inside the 64-row second burst (32 accepted + mismatch at +8)
++        var shared_miss = try newShared();
++        defer shared_miss.record.deinit();
++        try remember(&shared_miss, &p, corrupted);
++        {
++            var target_m: fake.Fake = .{ .gpa = gpa, .cycle_after = cycle, .probe_prompt = p.len, .pattern = &pat };
++            defer target_m.deinit();
++            var clock_m: fake.FixedClock = .{};
++            var eng_m = Engine.init(gpa, &burst_cfg, target_m.backend(), clock_m.clock());
++            defer eng_m.deinit();
++            var prop_m = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++            defer prop_m.deinit();
++            var r_m: recall.Reader = .{ .gpa = gpa, .shared = &shared_miss };
++            defer r_m.deinit();
++            var s_m = try sm.Stream.init(gpa, .{
++                .id = "miss",
++                .prompt = &p,
++                .max_new = 120,
++                .eos = &.{999},
++                .sampling = sampling,
++                .drafts = true,
++                .proposer = prop_m.proposer(),
++                .recall = &r_m,
++            });
++            defer s_m.deinit(gpa);
++            var widths_m: std.ArrayList(usize) = .empty;
++            defer widths_m.deinit(gpa);
++            try eng_m.addStream(&s_m);
++            while (eng_m.activeCount() > 0) {
++                try eng_m.step();
++                try widths_m.append(gpa, target_m.last_rows);
++            }
++            try std.testing.expectEqualSlices(u32, s0.emitted()[0..120], s_m.emitted());
++            // Round 0: 32 rows (100% accept -> escalates to 64); Round 1: 64 rows (mismatches -> resets width, falls back to <= 8)
++            try std.testing.expectEqual(@as(usize, 32), widths_m.items[0]);
++            try std.testing.expectEqual(@as(usize, 64), widths_m.items[1]);
++            try std.testing.expect(widths_m.items[2] <= 8);
++            try std.testing.expect(s_m.copy_width == null);
++        }
++
++        // 5. Same-request SuffixLookup (no Recall) also escalates 32 -> 64 -> 128 -> 256 with bit-exact parity!
++        if (sampling == null) {
++            var copy_prompt: [600 + 32]u32 = undefined;
++            @memcpy(copy_prompt[0..600], &pat);
++            @memcpy(copy_prompt[600..632], pat[0..32]);
++            const follow_pat = pat[32..];
++
++            var t_c0: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = copy_prompt.len, .pattern = follow_pat };
++            defer t_c0.deinit();
++            var c_c0: fake.FixedClock = .{};
++            var e_c0 = Engine.init(gpa, &burst_cfg, t_c0.backend(), c_c0.clock());
++            defer e_c0.deinit();
++            var s_c0 = try sm.Stream.init(gpa, .{ .id = "sc0", .prompt = &copy_prompt, .max_new = total_new, .eos = &.{999}, .sampling = null, .drafts = false });
++            defer s_c0.deinit(gpa);
++            try e_c0.addStream(&s_c0);
++            while (e_c0.activeCount() > 0) try e_c0.step();
++
++            var t_c1: fake.Fake = .{ .gpa = gpa, .cycle_after = 0, .probe_prompt = copy_prompt.len, .pattern = follow_pat };
++            defer t_c1.deinit();
++            var c_c1: fake.FixedClock = .{};
++            var e_c1 = Engine.init(gpa, &burst_cfg, t_c1.backend(), c_c1.clock());
++            defer e_c1.deinit();
++            var prop_c1 = try SuffixLookup.init(gpa, .{ .min_match = 4 });
++            defer prop_c1.deinit();
++            var s_c1 = try sm.Stream.init(gpa, .{ .id = "sc1", .prompt = &copy_prompt, .max_new = total_new, .eos = &.{999}, .sampling = null, .drafts = true, .proposer = prop_c1.proposer() });
++            defer s_c1.deinit(gpa);
++            var widths_c: std.ArrayList(usize) = .empty;
++            defer widths_c.deinit(gpa);
++            try e_c1.addStream(&s_c1);
++            while (e_c1.activeCount() > 0) {
++                try e_c1.step();
++                try widths_c.append(gpa, t_c1.last_rows);
++            }
++            try std.testing.expectEqualSlices(u32, s_c0.emitted(), s_c1.emitted());
++            try std.testing.expect(widths_c.items.len >= 4);
++            try std.testing.expectEqual(@as(usize, 32), widths_c.items[0]);
++            try std.testing.expectEqual(@as(usize, 64), widths_c.items[1]);
++            try std.testing.expectEqual(@as(usize, 128), widths_c.items[2]);
++            try std.testing.expectEqual(@as(usize, 256), widths_c.items[3]);
++        }
++    }
++}
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index f0d2322c1..19f5901db 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -215,17 +215,21 @@ pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
+     if (e.cfg.max_copy == 0 or s.force.items.len > 0 or (e.cfg.root_copies and s.root_copy_miss)) return .{};
+     const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
+     const most = @min(@as(i64, width), s.draftRoom() - 1);
++    var best: Copy = .{};
+     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
+         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
+         if (p.vtable.priced) return .{ .tokens = p.propose(s.context.items, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1)) catch &.{} };
+         const copied = p.proposeAfter(s.context.items, &.{}, most) catch &.{};
+         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
+-        if (copied.len >= least and p.lastMatch() >= e.cfg.enter_match) return .{ .tokens = copied };
++        if (copied.len >= least and p.lastMatch() >= e.cfg.enter_match) {
++            if (copied.len >= @as(usize, @intCast(most))) return .{ .tokens = copied };
++            best = .{ .tokens = copied };
++        }
+     };
+-    const r = s.recall orelse return .{};
+-    if (most < 2) return .{};
+-    const got = r.propose(s.context.items, @intCast(most), s.rounds);
+-    return if (got.len >= 2) .{ .tokens = got, .recalled = true } else .{};
++    const r = s.recall orelse return best;
++    if (most < 2) return best;
++    const got = r.proposeMin(s.context.items, @intCast(most), @intCast(e.cfg.enter_match), s.rounds);
++    return if (got.len >= 2 and got.len > best.tokens.len) .{ .tokens = got, .recalled = true } else best;
+ }
+ 
+ pub fn copyAhead(ptr: *anyopaque, w: *const depth.Who) bool {
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index e51ed63d1..861618fe6 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1084,7 +1084,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false };
++        return .{ .depth = depth, .step_ms = x.step_ms, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = x.streamBytes(), .chances = x.grant, .hold_costs = &x.hold_costs, .copy_first = x.eng.burst.copy_drafts };
+     }
+ 
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+@@ -1260,11 +1260,12 @@ pub const Drafter = struct {
+         }
+     }
+ 
+-    /// Where a features pointer sits in the engine's tapped rows: (0, row) of the slots' held rows, (1, row) of the
+-    /// last prompt call's. The other split rank's engine holds the same rows at the same places (it ran the same
+-    /// forwards with its own taps), so the step names the place, not the pointer.
++    /// Where a features pointer sits in the engine's tapped rows: (0, row) of the slots' held rows, (1, row) of
++    /// `taps_p` (last prompt call or > shared_rows wide burst), or (2, row) of `taps_d` (<= shared_rows wide burst).
++    /// The other split rank's engine holds the same rows at the same places (it ran the same forwards with its own
++    /// taps), so the step names the place, not the pointer.
+     fn source(x: *const Drafter, ptr: u64) ![2]u32 {
+-        const bufs = [2]?cuda.DeviceBuffer{ x.eng.held, x.eng.taps_p };
++        const bufs = [3]?cuda.DeviceBuffer{ x.eng.held, x.eng.taps_p, x.eng.taps_d };
+         for (bufs, 0..) |b, i| if (b) |buf| if (ptr >= buf.ptr and ptr < buf.ptr + buf.len) {
+             const off = ptr - buf.ptr;
+             if (off % row_bytes != 0) return error.DraftFeaturesUnsupported;
+@@ -1297,12 +1298,17 @@ pub const Drafter = struct {
+             .reserve => try x.reserveSlots(@intCast(a)),
+             .absorb => for (0..n) |i| {
+                 const w = words[i * item_words ..][0..item_words];
+-                if (w[1] > 1) {
++                if (w[1] > 2) {
+                     std.log.err("Inkling 2 Small DSpark: rank {d}: absorb item {d} from source {d}", .{ r, i, w[1] });
+                     return error.BadStep;
+                 }
+                 try x.haveSlot(w[0], op);
+-                const buf = (if (w[1] == 0) x.eng.held else x.eng.taps_p) orelse return error.UnpreparedInkling2Taps;
++                const buf = (switch (w[1]) {
++                    0 => x.eng.held,
++                    1 => x.eng.taps_p,
++                    2 => x.eng.taps_d,
++                    else => unreachable,
++                }) orelse return error.UnpreparedInkling2Taps;
+                 const global_only = (w[4] & 0x8000_0000) != 0;
+                 const rows: usize = w[4] & 0x7fff_ffff;
+                 if ((@as(usize, w[2]) + rows) * row_bytes > buf.len or @as(usize, w[3]) + rows > x.context) {
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 97dd941c2..e3035ebf4 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -20,9 +20,115 @@ pub const prompt_rows = 2048;
+ /// cache keeps falls between them; the grid, the marks and every kept state stay prompt_rows'.
+ pub const wide_rows = 2 * prompt_rows;
+ pub const window_rows = 8;
+-/// A shared decode forward's streams and rows at most.
++/// Logit & target-sampler stripe width (matches ops.q8_tc_rows_max = 32): keeps logit/sampler scratch at 32 rows
++/// even during wide 64/128/256-row copy bursts, saving 110.46 MiB/rank on TP=2 (92.05 MiB/rank on TP=4).
++pub const logit_stripe = 32;
++/// Ring 2 NVFP4 0-ULP auto-cap (ModelOpt NVFP4 decode parity) and Pair 3 EXL3 wide copy-burst cap.
++pub const nvfp4_burst_rows = 32;
++pub const exl3_burst_rows = 256;
++pub const max_decode_rows = 256;
++/// Confident suffix match length (tokens) required to enter a wide copy-burst round (zero regression on novel prose).
++pub const default_confident_match: u32 = 24;
++/// A shared decode forward's streams and standard-width rows at most.
+ pub const max_shared = 16;
+ pub const shared_rows = max_shared * window_rows;
++
++/// Resolved copy-draft / wide copy-burst policy for this checkpoint and environment.
++pub const BurstConfig = struct {
++    copy_drafts: bool = false,
++    copy_burst: bool = false,
++    max_rows: usize = window_rows, // per-stream max verification window (8..256)
++    first_rows: usize = window_rows, // initial copy-burst window (32 when burst enabled, else 8)
++    copy_match: i64 = default_confident_match, // suffix match floor (default 24)
++};
++
++/// Resolve wide copy-burst settings from checkpoint format and env toggles.
++/// - `TF_INKLING2_COPY_DRAFTS=1` enables copy drafts and defaults wide copy-burst ON (unless `TF_INKLING2_COPY_BURST=0`).
++/// - `TF_INKLING2_COPY_BURST=1` also enables copy drafts unless `TF_INKLING2_COPY_DRAFTS=0` explicitly disables them.
++/// - ModelOpt NVFP4 (`is_modelopt`) auto-caps `max_rows` to `nvfp4_burst_rows` (32) unless `TF_INKLING2_COPY_BURST_MAX` overrides it.
++/// - EXL3 (`!is_modelopt`) defaults `max_rows` to `exl3_burst_rows` (256: adaptive 32 -> 64 -> 128 -> 256).
++pub fn resolveBurstConfig(
++    is_modelopt: bool,
++    copy_drafts_opt: ?bool,
++    copy_burst_opt: ?bool,
++    burst_max_override: ?u32,
++    copy_match_override: ?u32,
++) BurstConfig {
++    const match_floor: i64 = @intCast(std.math.clamp(copy_match_override orelse default_confident_match, 4, 64));
++    const drafts_on = if (copy_drafts_opt) |v| v else (copy_burst_opt orelse false);
++    if (!drafts_on) {
++        return .{
++            .copy_drafts = false,
++            .copy_burst = false,
++            .max_rows = window_rows,
++            .first_rows = window_rows,
++            .copy_match = match_floor,
++        };
++    }
++    const burst_on = copy_burst_opt orelse true;
++    if (!burst_on) {
++        return .{
++            .copy_drafts = true,
++            .copy_burst = false,
++            .max_rows = window_rows,
++            .first_rows = window_rows,
++            .copy_match = match_floor,
++        };
++    }
++    const auto_max: usize = if (is_modelopt) nvfp4_burst_rows else exl3_burst_rows;
++    const max_r: usize = if (burst_max_override) |v|
++        std.math.clamp(@as(usize, v), window_rows, max_decode_rows)
++    else
++        auto_max;
++    const enabled = max_r > window_rows;
++    const first_r: usize = if (enabled) @min(logit_stripe, max_r) else window_rows;
++    return .{
++        .copy_drafts = true,
++        .copy_burst = enabled,
++        .max_rows = max_r,
++        .first_rows = first_r,
++        .copy_match = match_floor,
++    };
++}
++
++pub fn burstConfigFromEnv(is_modelopt: bool) !BurstConfig {
++    const env = @import("sys").environment;
++    const copy_drafts_opt = try env.read(?bool, "TF_INKLING2_COPY_DRAFTS", null);
++    const copy_burst_opt = try env.read(?bool, "TF_INKLING2_COPY_BURST", null);
++    const burst_max_override = try env.read(?u32, "TF_INKLING2_COPY_BURST_MAX", null);
++    const copy_match_override = try env.read(?u32, "TF_INKLING2_COPY_MATCH", null);
++    return resolveBurstConfig(is_modelopt, copy_drafts_opt, copy_burst_opt, burst_max_override, copy_match_override);
++}
++
++/// One stripe-clipped slice of a verify Part, used for <= logit_stripe (32-row) LM-head + sampling stripes.
++pub const StripePart = struct {
++    slot: u32,
++    first: u64, // position drawn by row 0 of this slice
++    out: []u32,
++};
++
++/// Clip `parts` (whose row base positions are `base_pos[i]`) to the stripe `[s0, s1)`.
++pub fn sliceStripeParts(parts: []const Part, base_pos: []const u64, s0: usize, s1: usize, out: []StripePart) usize {
++    var n: usize = 0;
++    var p_r0: usize = 0;
++    for (parts, base_pos) |p, pos0| {
++        const p_r1 = p_r0 + p.ids.len;
++        if (p_r1 > s0 and p_r0 < s1) {
++            const lo = @max(s0, p_r0);
++            const hi = @min(s1, p_r1);
++            const local_off = lo - p_r0;
++            const len = hi - lo;
++            out[n] = .{
++                .slot = p.slot,
++                .first = pos0 + 1 + local_off,
++                .out = p.out[local_off..][0..len],
++            };
++            n += 1;
++        }
++        p_r0 = p_r1;
++    }
++    return n;
++}
+ /// Partial slots a prompt call writes: 2,048 rows over 8 global chunks, up to 16 (256K) when the window reaches
+ /// past 128K; deeper calls attend in query stripes on global layers (forward.stripeRows).
+ const prompt_parts_min = 8;
+@@ -47,8 +153,8 @@ pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, s
+ const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false };
+ 
+ /// A slot's last verified window, while its rows may still be cut (keepRows): its first row in that forward, the
+-/// slot's length before it, its rows, and the forward's generation (any later forward ends the chance).
+-const Cut = struct { row0: usize = 0, base: usize = 0, rows: usize = 0, gen: u64 = 0 };
++/// slot's length before it, its rows, the forward's generation, and whether its taps live in `taps_p` (rows > shared_rows).
++const Cut = struct { row0: usize = 0, base: usize = 0, rows: usize = 0, gen: u64 = 0, from_bp: bool = false };
+ 
+ /// A slot's own tapped rows (rank 0 with a drafter): positions [at, at + rows) in `Engine.held`.
+ const Held = struct { at: u64 = 0, rows: usize = 0 };
+@@ -108,6 +214,7 @@ pub const Engine = struct {
+     pass_rows: usize = prompt_rows, // the most rows one prompt pass takes (prompt_rows or wide_rows)
+     tail_merge: bool = false, // TF_INKLING2_TAIL_MERGE: no last pass under the tiled expert kernels' rows (tailAt)
+     batch_sample: bool = true, // TF_INKLING2_BATCH_SAMPLE: batch all sampled streams in verifyShared into one gather/draw/sync
++    burst: BurstConfig = .{}, // wide copy-burst settings (Lever #4)
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, rank: usize, world: usize, o: Options) !*Engine {
+         const e = try gpa.create(Engine);
+@@ -138,14 +245,28 @@ pub const Engine = struct {
+         }
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
++        e.burst = try burstConfigFromEnv(e.w.is_modelopt);
++        if (e.burst.copy_burst) {
++            std.log.info("inkling2: wide copy-burst ON ({s}, max_rows={d}, first_rows={d}, confident_match={d}, logit_stripe={d})", .{
++                if (e.w.is_modelopt) "ModelOpt NVFP4 0-ULP guarded" else "EXL3",
++                e.burst.max_rows,
++                e.burst.first_rows,
++                e.burst.copy_match,
++                logit_stripe,
++            });
++        } else if (e.burst.copy_drafts) {
++            std.log.info("inkling2: copy drafts ON, wide copy-burst OFF (TF_INKLING2_COPY_BURST=0, max_rows={d}, confident_match={d})", .{ e.burst.max_rows, e.burst.copy_match });
++        }
+         e.pass_rows = try passRows(&e.w);
+         e.tail_merge = try @import("sys").environment.read(bool, "TF_INKLING2_TAIL_MERGE", true);
+         if (e.tail_merge) std.log.info("inkling2: TF_INKLING2_TAIL_MERGE=1: a prompt whose last pass would take under {d} rows takes one grid step before it, so the last pass stays on the tiled expert kernels (its rows' bits change)", .{@import("experts.zig").prompt_from});
+         std.log.info("inkling2: TF_INKLING2_PROMPT_ROWS={d}: a prompt pass takes up to {d} rows (the cache's grid {d})", .{ e.pass_rows, e.pass_rows, prompt_rows });
+         // a prompt chunk keeps its last row's logits alone (last_logits), at row 0; the partials stay sized for
+-        // prompt_rows (a wider call's deep global layers attend in query stripes, forward.stripeRows)
++        // prompt_rows (a wider call's deep global layers attend in query stripes, forward.stripeRows).
++        // Decode logits and sampler scratch are striped at logit_stripe (32) rows so wide copy bursts (64..256)
++        // never allocate a huge multi-hundred-MiB logit buffer.
+         e.shape_p = .{ .rows = e.pass_rows, .context = o.capacity, .heads = heads, .kv = kv, .logit_rows = 1, .kv8 = o.kv8, .kv4 = o.kv4 };
+-        e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .ring_rows = e.pass_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
++        e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .logit_rows = logit_stripe, .ring_rows = e.pass_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
+         errdefer {
+             for (e.parts.items) |*b| b.free();
+             e.parts.deinit(gpa);
+@@ -156,7 +277,8 @@ pub const Engine = struct {
+         errdefer e.bp.deinit();
+         e.bd = try fw.Buffers.init(gpa, d, &e.w, e.shape_d, shared);
+         errdefer e.bd.deinit();
+-        e.hist = .{ .base = 0, .rows = shared_rows, .kvw = kv * c.head_dim, .hidden = c.hidden };
++        const hist_rows = @max(shared_rows, e.burst.max_rows);
++        e.hist = .{ .base = 0, .rows = hist_rows, .kvw = kv * c.head_dim, .hidden = c.hidden };
+         e.hist_buf = try cuda.DeviceBuffer.alloc(d, @as(usize, c.layers) * e.hist.layerBytes());
+         errdefer e.hist_buf.free();
+         e.hist.base = e.hist_buf.ptr;
+@@ -199,11 +321,11 @@ pub const Engine = struct {
+         e.vision = o.vision;
+         if (o.vision != null and rank == 0) e.tower = try vision.Tower.load(gpa, io, d, dir, c.vision, pictures.picture_tokens);
+         errdefer if (e.tower) |t| t.deinit();
+-        e.picks = try cuda.DeviceBuffer.alloc(d, world * pickStride(shared_rows));
++        e.picks = try cuda.DeviceBuffer.alloc(d, world * pickStride(logit_stripe));
+         errdefer e.picks.free();
+-        e.picks_host = try gpa.alloc(u8, world * pickStride(shared_rows));
++        e.picks_host = try gpa.alloc(u8, world * pickStride(logit_stripe));
+         errdefer gpa.free(e.picks_host);
+-        e.smp = try sampler.Sampler.init(d, e.w.padded_vocab, shared_rows);
++        e.smp = try sampler.Sampler.init(d, e.w.padded_vocab, logit_stripe);
+         errdefer e.smp.deinit();
+         e.spans = try gpa.alloc(shard.Span, world);
+         errdefer gpa.free(e.spans);
+@@ -334,13 +456,29 @@ pub const Engine = struct {
+         e.helds[slot] = .{ .at = at, .rows = n };
+     }
+ 
+-    /// Tapped rows [start, start + count) of `slot`: its own held rows, or its last prompt call's while no forward
+-    /// has run since; a device pointer to bf16 [count][taps][hidden].
++    pub fn maxWindowRows(e: *const Engine) usize {
++        return e.burst.max_rows;
++    }
++
++    pub fn maxBatchRows(e: *const Engine) usize {
++        return @max(shared_rows, e.burst.max_rows);
++    }
++
++    /// Tapped rows [start, start + count) of `slot`: its own held rows, its last wide verify window's rows
++    /// (served directly from `taps_d`/`taps_p` while no later forward has run), or its last prompt call's;
++    /// a device pointer to bf16 [count][taps][hidden].
+     pub fn features(e: *const Engine, slot: u32, start: u64, count: u32) !u64 {
+         if (!e.taps_on) return error.UnpreparedInkling2Taps;
+         const rb = fw.tapRowBytes(&e.c);
+         const hd = e.helds[slot];
+         if (start >= hd.at and start + count <= hd.at + hd.rows) return e.held.?.ptr + slot * window_rows * rb + (start - hd.at) * rb;
++        if (slot < e.cuts.len) {
++            const ct = e.cuts[slot];
++            if (ct.gen == e.gen and start >= ct.base and start + count <= ct.base + ct.rows) {
++                const buf = (if (ct.from_bp) e.taps_p else e.taps_d) orelse return error.UnpreparedInkling2Taps;
++                return buf.ptr + (ct.row0 + (start - ct.base)) * rb;
++            }
++        }
+         if (e.chunk_slot == slot and e.chunk_gen == e.gen and start >= e.chunk_at and start + count <= e.chunk_at + e.chunk_rows)
+             return e.taps_p.?.ptr + (start - e.chunk_at) * rb;
+         return error.Inkling2TapsNotHeld;
+@@ -416,12 +554,13 @@ pub const Engine = struct {
+     /// `start` (a grid step; 0: a fresh pass); the first token once it ends the prompt.
+     pub fn prefillChunk(e: *Engine, ids: []const u32, start: usize, rows: usize) !?u32 {
+         const st = &e.st.?;
+-        if (ids.len == 0 or ids.len + window_rows >= e.capacity) return error.PromptTooLong;
++        const max_win = e.maxWindowRows();
++        if (ids.len == 0 or ids.len + max_win >= e.capacity) return error.PromptTooLong;
+         if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
+         const end = @min(ids.len, start + rows);
+-        try st.ensurePages(e.slot, end + window_rows, &e.states);
++        try st.ensurePages(e.slot, end + max_win, &e.states);
+         try st.syncPageTable(e.stream);
+         var f = e.forward(&e.bp, e.shape_p);
+         f.last_logits = true;
+@@ -455,96 +594,139 @@ pub const Engine = struct {
+         return t[0];
+     }
+ 
+-    /// Several streams' rows in one forward (each on its own slot), graphed.
++    /// Several streams' rows in one forward (each on its own slot); graphed for <= logit_stripe (32) rows,
++    /// and striped in <= 32-row LM-head + sampling passes for wider batches / wide copy-bursts (up to 256 rows).
+     pub fn verifyShared(e: *Engine, parts: []const Part) !void {
+         const st = &e.st.?;
+         if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
++        const max_win = e.maxWindowRows();
++        const max_batch = e.maxBatchRows();
+         var items: [max_shared]fw.Item = undefined;
+-        var ids: [shared_rows]i32 = undefined;
++        var base_pos: [max_shared]u64 = undefined;
++        var ids: [max_decode_rows]i32 = undefined;
+         var rows: usize = 0;
+         for (parts, 0..) |p, i| {
+-            if (p.ids.len == 0 or p.ids.len > window_rows or rows + p.ids.len > shared_rows) return error.WindowTooWide;
++            if (p.ids.len == 0 or p.ids.len > max_win or rows + p.ids.len > max_batch or p.out.len < p.ids.len) return error.WindowTooWide;
+             for (parts[0..i]) |q| if (q.slot == p.slot) return error.SlotTwice;
+             if (p.slot >= e.seqs.len) return error.Inkling2NoSlot;
+             if (st.pos[p.slot] + p.ids.len + 1 > e.capacity) return error.ContextFull;
++            base_pos[i] = st.pos[p.slot];
+             for (p.ids, 0..) |t, r| ids[rows + r] = @intCast(t);
+             items[i] = .{ .slot = p.slot, .ids = ids[rows..][0..p.ids.len] };
+             rows += p.ids.len;
+         }
+-        for (parts) |p| try st.ensurePages(p.slot, st.pos[p.slot] + p.ids.len + window_rows, &e.states);
++        for (parts) |p| try st.ensurePages(p.slot, st.pos[p.slot] + p.ids.len + max_win, &e.states);
+         try st.syncPageTable(e.stream);
++        const use_bp = rows > shared_rows;
++        const b: *fw.Buffers = if (use_bp) &e.bp else &e.bd;
++        const shape = if (use_bp) e.shape_p else e.shape_d;
++        const taps_buf: u64 = if (e.taps_on) (if (use_bp) e.taps_p.?.ptr else e.taps_d.?.ptr) else 0;
++        const striped = rows > logit_stripe;
+         const all_greedy = blk: {
+             for (parts) |p| if (e.seqs[p.slot].sampling != null) break :blk false;
+             break :blk true;
+         };
+-        const fused_top1 = all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
+-        var f = e.forward(&e.bd, e.shape_d);
++        const fused_top1 = !striped and all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
++        var f = e.forward(b, shape);
+         f.decode = true;
+         f.greedy_head = fused_top1;
++        f.defer_head = striped;
+         f.hist = e.hist;
+-        if (e.taps_on) f.taps = .{ .buf = e.taps_d.?.ptr, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
++        if (e.taps_on) f.taps = .{ .buf = taps_buf, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+         const plan = try f.stage(st, items[0..parts.len]);
+         // a window that may be cut: its slot's conv states before it (the hist keeps every row's inputs)
+         for (parts) |p| if (p.ids.len > 1) try e.backupSlot(p.slot);
+-        const Body = struct {
+-            f: fw.Forward,
+-            st: *const fw.State,
+-            p: fw.Plan,
+-            fn run(ctx: *anyopaque, _: cuda.Stream) anyerror!void {
+-                const b: *@This() = @ptrCast(@alignCast(ctx));
+-                try b.f.launch(b.st, b.p);
+-            }
+-        };
+-        var body: Body = .{ .f = f, .st = st, .p = plan };
+-        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1 };
+-        const print = cuda.graph_cache.fingerprintOf(&.{ st.kc[0], e.bd.ids.ptr, e.bd.parts.o });
+-        _ = try e.graphs.run(key, e.stream, print, .{ .ctx = &body, .run = Body.run });
++        if (!striped) {
++            const Body = struct {
++                f: fw.Forward,
++                st: *const fw.State,
++                p: fw.Plan,
++                fn run(ctx: *anyopaque, _: cuda.Stream) anyerror!void {
++                    const bb: *@This() = @ptrCast(@alignCast(ctx));
++                    try bb.f.launch(bb.st, bb.p);
++                }
++            };
++            var body: Body = .{ .f = f, .st = st, .p = plan };
++            const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1 };
++            const print = cuda.graph_cache.fingerprintOf(&.{ st.kc[0], e.bd.ids.ptr, e.bd.parts.o });
++            _ = try e.graphs.run(key, e.stream, print, .{ .ctx = &body, .run = Body.run });
++        } else {
++            try f.launch(st, plan);
++        }
+         e.gen += 1;
+         var r0: usize = 0;
+         for (parts) |p| {
+-            e.cuts[p.slot] = .{ .row0 = r0, .base = st.pos[p.slot], .rows = p.ids.len, .gen = e.gen };
+-            if (e.taps_on) try e.holdRows(p.slot, e.taps_d.?.ptr, r0, st.pos[p.slot], p.ids.len);
++            e.cuts[p.slot] = .{ .row0 = r0, .base = st.pos[p.slot], .rows = p.ids.len, .gen = e.gen, .from_bp = use_bp };
++            if (e.taps_on) {
++                if (p.ids.len <= window_rows) {
++                    try e.holdRows(p.slot, taps_buf, r0, st.pos[p.slot], p.ids.len);
++                } else {
++                    e.helds[p.slot] = .{};
++                }
++            }
+             r0 += p.ids.len;
+         }
+         fw.Forward.advance(st, items[0..parts.len]);
++        var sub: [max_shared]StripePart = undefined;
++        if (!striped) {
++            const nsub = sliceStripeParts(parts, base_pos[0..parts.len], 0, rows, &sub);
++            try e.drawStripe(&e.bd, sub[0..nsub], rows, fused_top1);
++            return;
++        }
++        const h: usize = e.c.hidden;
++        var s0: usize = 0;
++        while (s0 < rows) : (s0 += logit_stripe) {
++            const sn = @min(logit_stripe, rows - s0);
++            const nsub = sliceStripeParts(parts, base_pos[0..parts.len], s0, s0 + sn, &sub);
++            const stripe_greedy = blk: {
++                for (sub[0..nsub]) |sp| if (e.seqs[sp.slot].sampling != null) break :blk false;
++                break :blk true;
++            };
++            const stripe_top1 = stripe_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and sn <= ops.q8_tc_rows_max and e.w.head == .q8;
++            try f.runHead(b.normed + s0 * h * 2, sn, e.bd.logits.ptr, e.bd.logits.len, stripe_top1);
++            try e.drawStripe(&e.bd, sub[0..nsub], sn, stripe_top1);
++        }
++    }
++
++    /// Sample one <= logit_stripe (32-row) logit stripe in `b.logits` into `sub`.
++    fn drawStripe(e: *Engine, b: *fw.Buffers, sub: []const StripePart, rows: usize, fused_top1: bool) !void {
+         if (fused_top1) {
+-            try e.drawTop1Parts(&e.bd, parts, rows);
++            try e.drawTop1Stripe(b, sub, rows);
+             return;
+         }
+-        if (e.batch_sample and parts.len > 1 and rows <= e.smp.rows) {
++        if (e.batch_sample and sub.len > 1 and rows <= e.smp.rows) {
+             const all_sampled = blk: {
+-                for (parts) |p| if (e.seqs[p.slot].sampling == null) break :blk false;
++                for (sub) |sp| if (e.seqs[sp.slot].sampling == null) break :blk false;
+                 break :blk true;
+             };
+             if (all_sampled) {
+-                try e.drawSampledParts(&e.bd, parts, rows);
++                try e.drawSampledStripe(b, sub, rows);
+                 return;
+             }
+         }
+         var row: usize = 0;
+-        for (parts) |p| {
+-            e.slot = p.slot;
+-            try e.draw(&e.bd, row, p.ids.len, st.pos[p.slot] - p.ids.len + 1, e.seqs[p.slot].sampling, p.out[0..p.ids.len]);
+-            row += p.ids.len;
++        for (sub) |sp| {
++            e.slot = sp.slot;
++            try e.draw(b, row, sp.out.len, sp.first, e.seqs[sp.slot].sampling, sp.out);
++            row += sp.out.len;
+         }
+     }
+ 
+-    /// Draw all sampled parts in one tobf, one RoCE gather, one tf_draw_rows launch, one sync, and one download.
+-    fn drawSampledParts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
+-        const st = &e.st.?;
++    /// Draw all sampled parts of a <= logit_stripe stripe in one shard/batch pass and one sync.
++    fn drawSampledStripe(e: *Engine, b: *fw.Buffers, sub: []const StripePart, rows: usize) !void {
+         const sh = e.w.share;
+         const n = sh.vocab.len();
+         const real = @min(n, @as(usize, e.c.real_vocab) -| sh.vocab.lo);
+-        var rules: [shared_rows]sampler.Rule = undefined;
+-        var metas: [shared_rows]i32 = undefined;
+-        var out_all: [shared_rows]u32 = undefined;
++        var rules: [logit_stripe]sampler.Rule = undefined;
++        var metas: [logit_stripe]i32 = undefined;
++        var out_all: [logit_stripe]u32 = undefined;
+         var all_unfiltered = e.smp.shard_sample;
+         var all_topk = e.smp.shard_sample;
+         var all_adaptive = e.smp.shard_sample;
+         var max_k: u32 = 0;
+         var row: usize = 0;
+-        for (parts) |p| {
+-            const sm = e.seqs[p.slot].sampling.?;
++        for (sub) |sp| {
++            const sm = e.seqs[sp.slot].sampling.?;
+             const r_rule = sampler.rule(sm);
+             if (!sampler.isUnfiltered(r_rule)) all_unfiltered = false;
+             if (sampler.isShardTopK(r_rule)) {
+@@ -553,12 +735,11 @@ pub const Engine = struct {
+                 all_topk = false;
+                 if (!sampler.isUnfiltered(r_rule) and !sampler.isShardAdaptive(r_rule)) all_adaptive = false;
+             }
+-            const first: u64 = st.pos[p.slot] - p.ids.len + 1;
+-            for (0..p.ids.len) |k| {
++            for (0..sp.out.len) |k| {
+                 rules[row + k] = r_rule;
+-                metas[row + k] = @intCast(first + k - 1);
++                metas[row + k] = @intCast(sp.first + k - 1);
+             }
+-            row += p.ids.len;
++            row += sp.out.len;
+         }
+         if (all_unfiltered) {
+             try e.smp.drawShardRace(e.stream, e.exchange, sh.world, sh.rank, b.logits.ptr, n, real, sh.vocab.lo, rows, rules[0..rows], metas[0..rows], true, out_all[0..rows]);
+@@ -573,15 +754,15 @@ pub const Engine = struct {
+         }
+         try e.gathered();
+         row = 0;
+-        for (parts) |p| {
+-            e.slot = p.slot;
+-            @memcpy(p.out[0..p.ids.len], out_all[row..][0..p.ids.len]);
+-            row += p.ids.len;
++        for (sub) |sp| {
++            e.slot = sp.slot;
++            @memcpy(sp.out, out_all[row..][0..sp.out.len]);
++            row += sp.out.len;
+         }
+     }
+ 
+-    /// Reduce per-CTA greedy top-1 partials for all `rows` in one kernel, one gather, and one host sync.
+-    fn drawTop1Parts(e: *Engine, b: *fw.Buffers, parts: []const Part, rows: usize) !void {
++    /// Reduce per-CTA greedy top-1 partials for all `rows` of a <= logit_stripe stripe in one kernel, one gather, and one host sync.
++    fn drawTop1Stripe(e: *Engine, b: *fw.Buffers, sub: []const StripePart, rows: usize) !void {
+         const sh = e.w.share;
+         const n = sh.vocab.len();
+         const stride = pickStride(rows);
+@@ -596,9 +777,9 @@ pub const Engine = struct {
+         const bytes = e.picks_host[0 .. sh.world * stride];
+         try e.picks.download(0, bytes);
+         var row: usize = 0;
+-        for (parts) |p| {
+-            e.slot = p.slot;
+-            for (0..p.ids.len) |k| {
++        for (sub) |sp| {
++            e.slot = sp.slot;
++            for (0..sp.out.len) |k| {
+                 const r = row + k;
+                 var best: f32 = -std.math.inf(f32);
+                 var id: u32 = 0;
+@@ -611,9 +792,9 @@ pub const Engine = struct {
+                         id = i;
+                     }
+                 }
+-                p.out[k] = id;
++                sp.out[k] = id;
+             }
+-            row += p.ids.len;
++            row += sp.out.len;
+         }
+     }
+ 
+@@ -853,3 +1034,138 @@ test "engine: a 4,096-row pass's sliding ring holds the window behind its first
+     const d: fw.Shape = .{ .rows = shared_rows, .context = 262208, .heads = 24, .kv = 4, .ring_rows = wide_rows };
+     try std.testing.expect(d.sliding(&c).ring >= c.window + wide_rows);
+ }
++
++test "engine: wide copy-burst policy enforces NVFP4 32-row 0-ULP guard, EXL3 256-row cap, and A/B toggles" {
++    // Default (nothing set): off, standard 8-row window
++    const off = resolveBurstConfig(false, null, null, null, null);
++    try std.testing.expect(!off.copy_drafts and !off.copy_burst);
++    try std.testing.expectEqual(@as(usize, window_rows), off.max_rows);
++    try std.testing.expectEqual(@as(usize, window_rows), off.first_rows);
++    try std.testing.expectEqual(@as(i64, default_confident_match), off.copy_match);
++
++    // EXL3 with TF_INKLING2_COPY_DRAFTS=1: wide copy-burst defaults ON up to 256, starting at 32
++    const exl3 = resolveBurstConfig(false, true, null, null, null);
++    try std.testing.expect(exl3.copy_drafts and exl3.copy_burst);
++    try std.testing.expectEqual(@as(usize, exl3_burst_rows), exl3.max_rows);
++    try std.testing.expectEqual(@as(usize, logit_stripe), exl3.first_rows);
++    try std.testing.expectEqual(@as(i64, 24), exl3.copy_match);
++
++    // ModelOpt NVFP4 with TF_INKLING2_COPY_DRAFTS=1: auto-capped to 32 rows (Ring 2 0-ULP decode parity guard)
++    const nvfp4 = resolveBurstConfig(true, true, null, null, null);
++    try std.testing.expect(nvfp4.copy_drafts and nvfp4.copy_burst);
++    try std.testing.expectEqual(@as(usize, nvfp4_burst_rows), nvfp4.max_rows);
++    try std.testing.expectEqual(@as(usize, nvfp4_burst_rows), nvfp4.first_rows);
++
++    // Explicit TF_INKLING2_COPY_BURST=0 disables wide burst while keeping narrow 8-row copy drafts for clean A/B
++    const ab_off = resolveBurstConfig(false, true, false, null, null);
++    try std.testing.expect(ab_off.copy_drafts and !ab_off.copy_burst);
++    try std.testing.expectEqual(@as(usize, window_rows), ab_off.max_rows);
++
++    // TF_INKLING2_COPY_BURST=1 alone enables both, unless TF_INKLING2_COPY_DRAFTS=0 explicitly disables
++    const burst_only = resolveBurstConfig(false, null, true, 128, 32);
++    try std.testing.expect(burst_only.copy_drafts and burst_only.copy_burst);
++    try std.testing.expectEqual(@as(usize, 128), burst_only.max_rows);
++    try std.testing.expectEqual(@as(usize, 32), burst_only.first_rows);
++    try std.testing.expectEqual(@as(i64, 32), burst_only.copy_match);
++
++    const explicit_off = resolveBurstConfig(false, false, true, 256, null);
++    try std.testing.expect(!explicit_off.copy_drafts and !explicit_off.copy_burst);
++
++    // Explicit override on NVFP4 is honored (clamped to 8..256)
++    const nvfp4_ovr = resolveBurstConfig(true, true, true, 64, null);
++    try std.testing.expectEqual(@as(usize, 64), nvfp4_ovr.max_rows);
++    try std.testing.expectEqual(@as(usize, 32), nvfp4_ovr.first_rows);
++}
++
++test "engine: striped verify slicing maps single-stream 256-row burst and mixed multi-stream batches with exact positions" {
++    // Single stream, 256 rows starting at base_pos = 1000 -> 8 stripes of 32 rows each
++    var ids256: [256]u32 = undefined;
++    var out256: [256]u32 = @splat(0);
++    for (&ids256, 0..) |*x, i| x.* = @intCast(i + 1);
++    const single = [_]Part{.{ .slot = 3, .ids = &ids256, .out = &out256 }};
++    const single_base = [_]u64{1000};
++    var sub: [max_shared]StripePart = undefined;
++    var s0: usize = 0;
++    var stripes: usize = 0;
++    while (s0 < 256) : (s0 += logit_stripe) {
++        const sn = @min(logit_stripe, 256 - s0);
++        const nsub = sliceStripeParts(&single, &single_base, s0, s0 + sn, &sub);
++        try std.testing.expectEqual(@as(usize, 1), nsub);
++        try std.testing.expectEqual(@as(u32, 3), sub[0].slot);
++        try std.testing.expectEqual(@as(u64, 1001 + s0), sub[0].first);
++        try std.testing.expectEqual(sn, sub[0].out.len);
++        for (sub[0].out, 0..) |*dst, k| dst.* = @intCast(sub[0].first + k);
++        stripes += 1;
++    }
++    try std.testing.expectEqual(@as(usize, 8), stripes);
++    for (out256, 0..) |v, i| try std.testing.expectEqual(@as(u32, @intCast(1001 + i)), v);
++
++    // Multi-stream: slot 0 has 20 rows (pos 500), slot 1 has 45 rows (pos 800), slot 2 has 5 rows (pos 900) => 70 rows total
++    var a_ids: [20]u32 = @splat(1);
++    var b_ids: [45]u32 = @splat(2);
++    var c_ids: [5]u32 = @splat(3);
++    var a_out: [20]u32 = @splat(0);
++    var b_out: [45]u32 = @splat(0);
++    var c_out: [5]u32 = @splat(0);
++    const multi = [_]Part{
++        .{ .slot = 0, .ids = &a_ids, .out = &a_out },
++        .{ .slot = 1, .ids = &b_ids, .out = &b_out },
++        .{ .slot = 2, .ids = &c_ids, .out = &c_out },
++    };
++    const multi_base = [_]u64{ 500, 800, 900 };
++    s0 = 0;
++    while (s0 < 70) : (s0 += logit_stripe) {
++        const sn = @min(logit_stripe, 70 - s0);
++        const nsub = sliceStripeParts(&multi, &multi_base, s0, s0 + sn, &sub);
++        var covered: usize = 0;
++        for (sub[0..nsub]) |sp| {
++            covered += sp.out.len;
++            for (sp.out, 0..) |*dst, k| dst.* = @intCast(sp.first + k);
++        }
++        try std.testing.expectEqual(sn, covered);
++    }
++    for (a_out, 0..) |v, i| try std.testing.expectEqual(@as(u32, @intCast(501 + i)), v);
++    for (b_out, 0..) |v, i| try std.testing.expectEqual(@as(u32, @intCast(801 + i)), v);
++    for (c_out, 0..) |v, i| try std.testing.expectEqual(@as(u32, @intCast(901 + i)), v);
++}
++
++test "engine: striped logits + hist VRAM delta fits <= 200 MiB on Pair 3 TP=2 (EXL3 256) and saves VRAM on Ring 2 TP=4 (NVFP4 32)" {
++    const c: cfg.Config = .{};
++    const padded_vocab: usize = 201088;
++    // Pair 3 TP=2 (kv = 4, shard_vocab = 100544)
++    const tp2_vocab: usize = padded_vocab / 2;
++    const tp2_logit_saved: i64 = @intCast((shared_rows - logit_stripe) * tp2_vocab * 4 + 2 * (shared_rows - logit_stripe) * padded_vocab * 2);
++    try std.testing.expectEqual(@as(i64, 115_826_688), tp2_logit_saved); // 110.46 MiB saved on bd.logits + smp.full + smp.pack
++    const hist128_tp2: fw.Hist = .{ .base = 0, .rows = shared_rows, .kvw = 4 * c.head_dim, .hidden = c.hidden };
++    const hist256_tp2: fw.Hist = .{ .base = 0, .rows = exl3_burst_rows, .kvw = 4 * c.head_dim, .hidden = c.hidden };
++    const tp2_hist_added: i64 = @intCast(@as(usize, c.layers) * (hist256_tp2.layerBytes() - hist128_tp2.layerBytes()));
++    try std.testing.expectEqual(@as(i64, 251_658_240), tp2_hist_added); // +240.00 MiB for 256-row hist
++    const tp2_net_256 = tp2_hist_added - tp2_logit_saved;
++    try std.testing.expectEqual(@as(i64, 135_831_552), tp2_net_256); // +129.54 MiB net
++    try std.testing.expect(tp2_net_256 < 200 * 1024 * 1024);
++
++    // Ring 2 TP=4 (NVFP4 auto-capped to 32 -> hist stays 128 -> net savings!)
++    const tp4_vocab: usize = padded_vocab / 4;
++    const tp4_logit_saved: i64 = @intCast((shared_rows - logit_stripe) * tp4_vocab * 4 + 2 * (shared_rows - logit_stripe) * padded_vocab * 2);
++    try std.testing.expectEqual(@as(i64, 96_522_240), tp4_logit_saved); // 92.05 MiB/rank saved on Ring 2 TP=4
++}
++
++test "engine: Hist layout for 128 and 256 rows is contiguous, monotonic, and 64-bit safe across 48 layers x 4 sites" {
++    const c: cfg.Config = .{};
++    for ([_]usize{ 128, 256 }) |rows| {
++        const h: fw.Hist = .{ .base = 0x1000_0000, .rows = rows, .kvw = 4 * c.head_dim, .hidden = c.hidden };
++        const expected_layer = rows * (2 * h.kvw + 2 * h.hidden) * 4;
++        try std.testing.expectEqual(expected_layer, h.layerBytes());
++        var prev_end: usize = 0;
++        for (0..c.layers) |layer| {
++            for (0..4) |site| {
++                const off = h.offset(layer, site);
++                const bytes = rows * h.width(site) * 4;
++                try std.testing.expectEqual(prev_end, off);
++                prev_end = off + bytes;
++            }
++        }
++        try std.testing.expectEqual(@as(usize, c.layers) * expected_layer, prev_end);
++        try std.testing.expect(prev_end < (@as(usize, 1) << 31));
++    }
++}
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index f5bdc717f..38337917b 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -312,7 +312,7 @@ pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits
+         c.act_mode = 3;
+         c.caps = .{ caps.gate, caps.up };
+         const csc = try carve(l, sc, rows, false);
+-        _ = try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), false, false);
++        _ = try runPromptWith(e, f, s, c, x, x_stride, pick, wts, rows, out, csc, planAt(l, sc), false, false, true);
+         return .{ .f = f.combine, .y = csc.y, .wts = wts, .dims = l.dims, .slots = sc.slots };
+     };
+     try run(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+@@ -321,12 +321,18 @@ pub fn runSplit(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits
+ 
+ /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
+ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch) !void {
+-    _ = try runMaybeBf16(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, false);
++    _ = try runMaybeBf16With(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, false, true);
+ }
+ 
+ /// Like `run`, but when `want_bf16` is true and the MXFP8 down_fuse path is taken, writes BF16 directly to `out`
+ /// (halving store bandwidth and letting RoCE run `allReduceBf16` directly). Returns true iff `out` is BF16.
+ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, want_bf16: bool) !bool {
++    return runMaybeBf16With(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, want_bf16, true);
++}
++
++/// Like `runMaybeBf16`, with `allow_mxfp8` controlling whether lossy MXFP8 prompt kernels may run at `rows >= prompt_from`.
++/// Wide decode/verify calls pass `allow_mxfp8 = false` to stay on exact FP16/BF16-activation tiled prompt kernels.
++pub fn runMaybeBf16With(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, want_bf16: bool, allow_mxfp8: bool) !bool {
+     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
+     if (l.experts < 1 or l.experts > 512 or (l.codebook != .mul1 and l.codebook != .mcg) or l.gu_stride != 0) return error.BadExperts;
+     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+@@ -334,7 +340,7 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+     c.act_mode = 3;
+     c.caps = .{ caps.gate, caps.up };
+     const p = planAt(l, sc);
+-    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16);
++    if (e.fast) |f| if (promptable(l, rows) and x_dtype == .bf16 and wts != 0) return runPrompt(e, f, s, c, x, x_stride, pick, wts, rows, out, try carve(l, sc, rows, false), p, want_bf16, allow_mxfp8);
+     if (rows > sc.grouped_rows) return error.BadExperts; // z holds no more rows' partials
+     var it: ex.Items = .{ .router = &e.router, .plan = p, .tile = if (rows >= wide_from and l.codebook == .mul1) 32 else 16 };
+     var out_bf16 = false;
+@@ -394,12 +400,12 @@ fn int(n: usize) i32 {
+ /// A prompt call on the tiled kernels: 64-member items, gate/up with the softcaps and the rotation into down's inputs,
+ /// down into the slot rows (scratch y, over xg|xu: gate/up has read both), then the routing-weighted sum of each
+ /// row's slots (down_combine's order).
+-fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, want_bf16: bool) !bool {
+-    return runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, true, want_bf16);
++fn runPrompt(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, want_bf16: bool, allow_mxfp8: bool) !bool {
++    return runPromptWith(e, f, s, l, x, x_stride, pick, wts, rows, out, sc, p, true, want_bf16, allow_mxfp8);
+ }
+ 
+ /// runPrompt; `combine` false leaves the slot combine to the caller (runSplit).
+-fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, combine: bool, want_bf16: bool) !bool {
++fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64, x_stride: usize, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, p: grouped.Plan, combine: bool, want_bf16: bool, allow_mxfp8: bool) !bool {
+     const slots = sc.slots;
+     const pairs = rows * slots;
+     const count = l.experts + 1; // standard mode's skip id, as core's runWith routes
+@@ -418,7 +424,7 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const dn_f = if (wide) |w| w.dn[kd] else if (f.nb) |nb| nb.dn[kd] else f.dn[kd];
+     const threads: u32 = if (wide != null) 512 else 256;
+     const can_dn_fuse = f.dn_fuse != null and combine and wide == null and slots == 8 and l.dims % 256 == 0;
+-    const use_mx_gu = e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
++    const use_mx_gu = allow_mxfp8 and e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
+     const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
+     const fused_rot_q = use_mx_gu and l.dims <= 4608;
+     if (!fused_rot_q) {
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 25977f0ea..fcd281278 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -249,15 +249,19 @@ pub const Leader = struct {
+     /// Several streams' rows in one forward on every rank: parts' slots and rows, then ids.
+     pub fn verifyShared(x: *Leader, parts: []const engine.Part) !void {
+         if (parts.len == 0 or parts.len > engine.max_shared) return error.WindowTooWide;
+-        var buf: [2 * engine.max_shared + engine.shared_rows]u32 = undefined;
++        const max_win = x.e.maxWindowRows();
++        const max_batch = x.e.maxBatchRows();
++        var buf: [2 * engine.max_shared + engine.max_decode_rows]u32 = undefined;
+         var n: usize = 2 * parts.len;
++        var total_rows: usize = 0;
+         for (parts, 0..) |p, i| {
+-            if (n + p.ids.len > buf.len or p.ids.len == 0 or p.ids.len > engine.window_rows) return error.WindowTooWide;
++            if (p.ids.len == 0 or p.ids.len > max_win or total_rows + p.ids.len > max_batch or n + p.ids.len > buf.len) return error.WindowTooWide;
+             for (parts[0..i]) |q| if (q.slot == p.slot) return error.SlotTwice;
+             buf[2 * i] = p.slot;
+             buf[2 * i + 1] = @intCast(p.ids.len);
+             @memcpy(buf[n..][0..p.ids.len], p.ids);
+             n += p.ids.len;
++            total_rows += p.ids.len;
+         }
+         try x.send(.{ .kind = @backingInt(Kind.shared), .depth = @intCast(parts.len) }, buf[0..n]);
+         try x.e.verifyShared(parts);
+@@ -357,13 +361,15 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+             .shared => {
+                 const k = h.depth;
+                 if (k == 0 or k > engine.max_shared or step.ids.len < 2 * k) return error.BadStep;
++                const max_win = e.maxWindowRows();
++                const max_batch = e.maxBatchRows();
+                 var parts: [engine.max_shared]engine.Part = undefined;
+-                var outs: [engine.shared_rows]u32 = undefined;
++                var outs: [engine.max_decode_rows]u32 = undefined;
+                 var at: usize = 2 * k;
+                 var row: usize = 0;
+                 for (parts[0..k], 0..) |*p, i| {
+                     const n = step.ids[2 * i + 1];
+-                    if (at + n > step.ids.len or row + n > outs.len) return error.BadStep;
++                    if (n == 0 or n > max_win or at + n > step.ids.len or row + n > max_batch or row + n > outs.len) return error.BadStep;
+                     p.* = .{ .slot = step.ids[2 * i], .ids = step.ids[at..][0..n], .out = outs[row..][0..n] };
+                     at += n;
+                     row += n;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 3d38abdb0..e255fa785 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -895,6 +895,7 @@ pub const Forward = struct {
+     images: ?Images = null, // a prompt call's pictures: its one stream's rows from prompt position `lo`
+     last_logits: bool = false, // the head on the call's last row only (a prompt chunk draws from it alone)
+     skip_logits: bool = false, // no head at all: a prompt call before the prompt's last (nothing draws from it)
++    defer_head: bool = false, // stop after the final mix & tap 48 so the caller can stripe `runHead` over <= 32-row chunks
+     greedy_head: bool = false, // all-greedy decode batch: fuse post-softcap tile top-1 into Q8 TC lm_head epilogue
+     /// A decode call (verify windows): every projection, expert and exchange on the decode kernels at any row count,
+     /// so a window's row has the bits a lone decode row of the same token would.
+@@ -1220,7 +1221,7 @@ pub const Forward = struct {
+         const ns: usize = if (p.stripe > 0) (n + p.stripe - 1) / p.stripe else 0;
+         const lay = layout(n, p.ni, p.nt, ns);
+         var rows_by: [2]kernels.Rows = undefined;
+-        for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni) };
++        for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni), .no_fp8_prompt = f.decode };
+         const conv_segs = base + lay.conv;
+         const streams = p.ni;
+         try ops.embed(k, s, base, n, f.w.embed, f.w.embed_norm, b.x, h, c.eps);
+@@ -1414,8 +1415,10 @@ pub const Forward = struct {
+                     .exl3 => |ex| if (piped) {
+                         pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
+                     } else if (want_moe_bf16) {
+-                        moe_is_bf16 = try experts.runMaybeBf16(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, true);
+-                    } else try experts.run(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs),
++                        moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, true, !f.decode);
++                    } else {
++                        _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
++                    },
+                     .modelopt => |ml| if (f.decode)
+                         try modelopt.runF32Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch)
+                     else
+@@ -1441,27 +1444,33 @@ pub const Forward = struct {
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
+         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
+-        if (f.skip_logits and f.taps == null) return; // nothing draws from this call's rows
++        if (f.skip_logits and !f.defer_head and f.taps == null) return; // nothing draws from this call's rows
+         var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+         for (0..nb) |j| fm.blocks[j] = b.blocks + j * n * h * 2;
+         fm.norm[0] = f.w.norm;
+         const fpre: u64 = if (b.pre != null and k.pre_on and ops.wideMix(n)) b.pre.?.at(f.w.layers.len, 0) else 0;
+         try ops.mixWith(k, s, fm, fpre);
+         if (f.taps) |t| if (!t.prenorm48) try f.tap(t, b.normed, n, tap_layers.len - 1);
+-        if (f.skip_logits) return; // the taps only: nothing draws from this call's rows
+-        const nv = f.w.share.vocab.len();
++        if (f.skip_logits or f.defer_head) return; // taps only, or caller runs `runHead` in stripes
+         const hr: usize = if (f.last_logits) n - 1 else 0; // rows before hr keep no logits
+-        // the kept rows' logits from row 0 (a prompt chunk's last row at row 0: its buffer holds one row)
+-        if ((n - hr) * nv * 4 > b.logits.len) return error.Inkling2Logits;
+-        const n_head = n - hr;
+-        if (f.greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
++        try f.runHead(b.normed + hr * h * 2, n - hr, b.logits.ptr, b.logits.len, f.greedy_head);
++    }
++
++    /// Project `n_head` normalized rows into softcapped logits (or fused Q8 TC tile top-1 partials when `greedy_head`).
++    pub fn runHead(f: Forward, normed: u64, n_head: usize, dst_logits: u64, dst_bytes: usize, greedy_head: bool) !void {
++        const c = &f.w.config;
++        const k = &f.m.ops;
++        const s = f.stream;
++        const nv = f.w.share.vocab.len();
++        if (n_head * nv * 4 > dst_bytes) return error.Inkling2Logits;
++        if (greedy_head and k.q8_tc and k.q8_top1 and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
+             const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
+-            try ops.q8dotTop1Cap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
++            try ops.q8dotTop1Cap(k, s, normed, f.w.head.q8, dst_logits, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
+         } else if (k.q8_tc and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
+-            try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
++            try ops.q8dotCap(k, s, normed, f.w.head.q8, dst_logits, n_head, c.logit_softcap);
+         } else {
+-            try f.dense(f.w.head, b.normed + hr * h * 2, n_head, b.logits.ptr, .f32);
+-            try ops.softcap(k, s, b.logits.ptr, n_head * nv, c.logit_softcap);
++            try f.dense(f.w.head, normed, n_head, dst_logits, .f32);
++            try ops.softcap(k, s, dst_logits, n_head * nv, c.logit_softcap);
+         }
+     }
+ };
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9ab56821a..455dcd629 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -247,6 +247,7 @@ pub const Rows = struct {
+     last_pos: u32, // the call's latest row position (a global layer's chunks run to it)
+     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
+     no_split: bool = false, // a query stripe: never the split kernel, so its rows' bits are the whole call's
++    no_fp8_prompt: bool = false, // decode/verify calls > split_rows stay on exact BF16 attn_prompt4 (never lossy FP8)
+ };
+ 
+ fn int(x: anytype) c_int {
+@@ -445,7 +446,7 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             p.add(int(kv.max_pages));
+         }
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+-        if (kv.int4 and k.prompt4_fp8 and k.prompt4_preexp and preexp_slab != 0 and r.rows >= 256 and l.chunk % tile_keys == 0) {
++        if (kv.int4 and !r.no_fp8_prompt and k.prompt4_fp8 and k.prompt4_preexp and preexp_slab != 0 and r.rows >= 256 and l.chunk % tile_keys == 0) {
+             const live_chunks = slotsFor(l, r.last_pos + 1);
+             const full_tiles = l.chunk / tile_keys;
+             var ci: u32 = 0;
+@@ -464,7 +465,7 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+                 cp.add(int(ci));
+                 try goShared(k.attn_prompt4_fp8_preexp, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt4_preexp_shared, &cp);
+             }
+-        } else if (kv.int4 and k.prompt4_fp8) {
++        } else if (kv.int4 and !r.no_fp8_prompt and k.prompt4_fp8) {
+             try goShared(k.attn_prompt4_fp8, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt4_fp8_shared, &p);
+         } else if (kv.int4) {
+             try goShared(k.attn_prompt4, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt4_shared, &p);
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index c9b3a027d..fcb691b24 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -68,29 +68,29 @@ pub const Lanes = struct {
+         .prefill_features = prefillFeaturesFn,
+     };
+ 
+-    /// Round facts: windows of up to max_rows rows (a drafter's, through lanes' Drafted), no head of its own,
+-    /// several streams' windows in one shared forward.
++    /// Round facts: DSpark rounds stay <= window_rows (8), while confident copy/recall bursts escalate
++    /// adaptively (32 -> 64 -> 128 -> 256 on EXL3; auto-capped to 32 on ModelOpt NVFP4 for 0-ULP decode parity).
+     pub fn facts(self: *const Lanes) lanes.Model {
+-        _ = self;
+         const lone = costs.read("TF_INKLING2_LONE_COSTS", &costs.lone);
+         const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
+-        // TF_INKLING2_COPY_DRAFTS (opt-in): core's verified context copies, priced against the stream's own plain
+-        // rounds; the target verifies every copied token, so greedy output keeps its bits
+-        const copies = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false;
++        const b = self.x.e.burst;
+         return .{
+             .window_costs = lone,
+             .window_costs_lone = lone.len > 0,
+             .shared_costs = shared,
+-            .copy_drafts = copies,
+-            .copy_guard = copies,
+-            .exact_width = max_rows,
++            .copy_drafts = b.copy_drafts,
++            // Wide copy-burst escalates 32->64->128->256 beyond lone_costs' 1..8 table, so skip the narrow lone_copy guard when burst is active.
++            .copy_guard = b.copy_drafts and !b.copy_burst,
++            .copy_match = b.copy_match,
++            .exact_width = @intCast(b.max_rows),
++            .first_copy_rows = @intCast(b.first_rows),
+             .gpu_tokens = false,
+             .speculate = false,
+             .speculate_early = false,
+             .drafts = 0,
+             .plain_share = true, // one-row windows of several streams share a forward
+             .hidden_rows = true,
+-            .batch_rows = engine.shared_rows,
++            .batch_rows = @intCast(self.x.e.maxBatchRows()),
+             .max_streams = engine.max_shared,
+         };
+     }
+@@ -145,7 +145,7 @@ pub const Lanes = struct {
+     /// A prompt pass begins: the stream's slot claimed and bound; where it resumes (a kept state in this slot).
+     fn opening(self: *Lanes, s: *lanes.Stream) !?follow.Kept {
+         const ids = s.prompt();
+-        if (ids.len + s.max_new + max_rows >= self.x.e.capacity) return error.PromptTooLong;
++        if (ids.len + s.max_new + self.x.e.maxWindowRows() >= self.x.e.capacity) return error.PromptTooLong;
+         if (s.images.len > 0 and self.x.e.vision == null) return error.NoVision;
+         const l = try claim(&self.lanes, self.x.e.gpa, s, self);
+         l.fill = null;
+@@ -276,25 +276,29 @@ pub const Lanes = struct {
+         return self.drawn[handle % ring];
+     }
+ 
+-    /// A round's one-row windows in one forward (Engine.verifyShared), one stream or several.
++    /// A round's windows in one forward (Engine.verifyShared), one stream or several (up to maxBatchRows).
+     fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
+         const self = of(ptr);
+         if (windows.len > engine.max_shared) return error.WindowTooWide;
++        const max_win = self.x.e.maxWindowRows();
++        const max_batch = self.x.e.maxBatchRows();
+         var parts: [engine.max_shared]engine.Part = undefined;
+-        var ids: [engine.max_shared][max_rows]u32 = undefined;
+-        var sampled: [engine.max_shared][max_rows]u32 = undefined;
++        var ids_buf: [engine.max_decode_rows]u32 = undefined;
++        var sampled_buf: [engine.max_decode_rows]u32 = undefined;
++        var row0: usize = 0;
+         for (windows, 0..) |w, k| {
+             if (w.parents != null) return error.TreesNotBuilt;
+             if (w.masks.len > 0) return error.Inkling2NoGrammar;
+             const l = try self.bind(w.stream);
+             if (w.held > 0) return error.NoHeldDrafts; // drafts reach this target as host tokens (Drafted)
+             const rows = w.rows();
+-            if (rows > max_rows) return error.WindowTooWide;
++            if (rows > max_win or row0 + rows > max_batch) return error.WindowTooWide;
+             const pos = self.x.e.pos();
+             for (w.positions, 0..) |p, r| if (p != pos + 1 + r) return error.PositionMismatch;
+-            ids[k][0] = w.pending;
+-            @memcpy(ids[k][1..rows], w.tokens);
+-            parts[k] = .{ .slot = l.slot, .ids = ids[k][0..rows], .out = sampled[k][0..rows] };
++            ids_buf[row0] = w.pending;
++            @memcpy(ids_buf[row0 + 1 ..][0 .. rows - 1], w.tokens);
++            parts[k] = .{ .slot = l.slot, .ids = ids_buf[row0..][0..rows], .out = sampled_buf[row0..][0..rows] };
++            row0 += rows;
+         }
+         const t0: ?u64 = if (trace()) clockNs() else null;
+         try self.x.verifyShared(parts[0..windows.len]);
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index e846186c0..a5cfe9015 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -91,9 +91,9 @@ pub fn weightShare(a: std.mem.Allocator, io: std.Io, dir: []const u8, total: u64
+     return (total - whole) / p.world + whole;
+ }
+ 
+-/// Positions a stream holds: `context` plus a window, in whole 64-key tiles.
++/// Positions a stream holds: `context` plus the widest copy-burst window (256 rows), in whole 64-key tiles.
+ pub fn capacity(context: usize) usize {
+-    return std.mem.alignForward(usize, context + engine.window_rows, 64);
++    return std.mem.alignForward(usize, context + engine.max_decode_rows, 64);
+ }
+ 
+ const Owned = struct {
+@@ -193,7 +193,7 @@ fn openRank(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     return .{
+         .backend = own.lanes.backend(),
+         .facts = own.lanes.facts(),
+-        .rows = ink_lanes.max_rows,
++        .rows = @intCast(own.e.maxWindowRows()),
+         .stream_bytes = own.e.seqBytes(),
+         .ctx = own,
+         .deinit = close,
+@@ -388,8 +388,8 @@ test "native: refusals explain themselves; a stream's capacity holds the context
+     try std.testing.expect(explain(null, error.Inkling2RequiresSm121) != null);
+     try std.testing.expect(explain(null, error.Inkling2RequiresTwoRanks) != null);
+     try std.testing.expect(explain(null, error.NoCommId) != null);
+-    try std.testing.expectEqual(@as(usize, 1048576 + 64), capacity(1048576));
+-    try std.testing.expectEqual(@as(usize, 131072 + 64), capacity(131072));
++    try std.testing.expectEqual(@as(usize, 1048576 + engine.max_decode_rows), capacity(1048576));
++    try std.testing.expectEqual(@as(usize, 131072 + engine.max_decode_rows), capacity(131072));
+ }
+ 
+ test "native: the ranks compare every shard byte, so one changed byte in a pack changes the digest" {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index fb27385e2..e912445db 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -230,7 +230,10 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history and --recall memory; a copy ahead takes the round and DSpark holds no drafts for it; enables wide copy-burst verification unless TF_INKLING2_COPY_BURST=0; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_COPY_BURST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: adaptive wide copy-burst verification 32->64->128->256 on EXL3, auto-capped to 32 on ModelOpt NVFP4 for 0-ULP decode parity; 0: cap copy rounds to 8 rows for A/B; unset or blank follows TF_INKLING2_COPY_DRAFTS)" },
++    .{ .name = "TF_INKLING2_COPY_BURST_MAX", .scope = .inkling2, .kind = .u32, .min = 8, .max = 256, .forms = "a whole copy-burst max window width from 8 to 256 rows (default 256 on EXL3, 32 on ModelOpt NVFP4)" },
++    .{ .name = "TF_INKLING2_COPY_MATCH", .scope = .inkling2, .kind = .u32, .min = 4, .max = 64, .forms = "a whole confident suffix match length from 4 to 64 tokens required to enter a copy-burst round (default 24)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: grouped expert calls with routing weights skip the dead fp32 slot-row stores of the down epilogue, tf_exl3_down_combine_nd; the same bits; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 69741cf54..474f4783c 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -146,6 +146,11 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_ROUTE_BATCH", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "0", .n = 0 },
+     .{ .name = "TF_INKLING2_DENSE_Q4", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_COPY_BURST", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_COPY_BURST", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_COPY_BURST_MAX", .raw = "32", .n = 32 },
++    .{ .name = "TF_INKLING2_COPY_BURST_MAX", .raw = "256", .n = 256 },
++    .{ .name = "TF_INKLING2_COPY_MATCH", .raw = "24", .n = 24 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+-- 
+2.43.0
+

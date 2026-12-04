@@ -1,0 +1,168 @@
+From 5de4ef9cbfbc9e2e44f16aaa8d1324b9dc0ed3d9 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 04:33:55 +0500
+Subject: [PATCH 107/110] inkling2: preserve 0-ULP conc_parity by guarding
+ prefill_many <128-row items and short global split attention
+
+Hardware probes on GB10 (sm_121) confirm every verifyShared (decode=true, rows=1..32,
+streams=1..4) kernel is 0-ULP bit-exact after 6ec308e18, while packing short (<128-row)
+prompts in prefill_many crosses five solo-vs-batched numerical boundaries:
+- n >= 16: q8_tc -> cuBLASLt and tf_ink2_mix -> mix_rows_pre_v
+- n > 32 / n > 96: route_batch -> cuBLASLt router_gemm and cuBLASLt BF16 heuristic algo switch
+- n > 64: split BF16 attention (attn_db4) -> FP8 prompt attention (attn_prompt4_fp8)
+- n >= 128: BF16 dense & grouped EXL3 MoE -> lossy MXFP8 dense & exl3_mxfp8
+
+Require each stream in prefill_many to have an uncached delta >= experts.prompt_from (128)
+so short interactive prompts fall back cleanly to solo prefillChunk (0-ULP identical to
+conc=1) while >=128-row warm turns (e.g. 4x500..4x1024) continue packing in one pass.
+Also preserve allow_split=true in buildGlobalStripes for <=64-row prompt items.
+---
+ zig/src/families/inkling2/forward.zig      |  6 ++-
+ zig/src/families/inkling2/forward_test.zig | 14 +++++++
+ zig/src/families/inkling2/lanes.zig        | 47 ++++++++++++++++++++--
+ 3 files changed, 62 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 6c7c654c7..64955db0a 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1246,6 +1246,9 @@ pub fn buildGlobalStripes(
+         } else {
+             const st_j = stripeRows(c, len_j, heads, sp_j, slots) orelse return error.Inkling2Partials;
+             const chunk_j = if (st_j > 0) st_j else len_j;
++            // Short prompt items (<= split_rows = 64) that fit split partials stay on exact BF16 split attention
++            // (tf_ink2_attn_db4), matching solo ni == 1 instead of downgrading to FP8 prompt attention.
++            const split_prompt = st_j == 0 and len_j <= kernels.split_rows and len_j * heads * sp_j * kernels.subs <= slots;
+             var off: usize = 0;
+             while (off < len_j) : (off += chunk_j) {
+                 const m = @min(chunk_j, len_j - off);
+@@ -1255,11 +1258,12 @@ pub fn buildGlobalStripes(
+                     .rows = @intCast(m),
+                     .last_pos = @intCast(p0_j + off + m - 1),
+                     .stride = sp_j,
+-                    .allow_split = false,
++                    .allow_split = split_prompt,
+                 };
+                 out.segs[ns] = .{ .row0 = 0, .n = @intCast(m), .p0 = g.p0 + @as(i32, @intCast(off)), .pad = g.pad, .off = g.off };
+                 ns += 1;
+             }
++            if (split_prompt) need_mono = @max(need_mono, kernels.tileCount(len_j, group));
+         }
+     }
+     if (need_mono > max_mono_tiles) return error.Inkling2Partials;
+diff --git a/zig/src/families/inkling2/forward_test.zig b/zig/src/families/inkling2/forward_test.zig
+index 41d0f467e..d42b28b78 100644
+--- a/zig/src/families/inkling2/forward_test.zig
++++ b/zig/src/families/inkling2/forward_test.zig
+@@ -145,6 +145,20 @@ test "forward: buildGlobalStripes plans per-item stripes for 4x500 warm-turns an
+         covered += sm.rows;
+     }
+     try std.testing.expectEqual(@as(u32, 2048), covered);
++
++    // 3. Short prompt items (<= split_rows=64) in multi-item passes preserve exact BF16 split attention (allow_split=true),
++    // while >64-row items keep prompt4_fp8 (allow_split=false).
++    const short_segs = [_]kernels.Seg{
++        .{ .row0 = 0, .n = 26, .p0 = 12, .pad = 0, .off = 0 * per_slot },
++        .{ .row0 = 26, .n = 56, .p0 = 12, .pad = 1, .off = 1 * per_slot },
++        .{ .row0 = 82, .n = 128, .p0 = 12, .pad = 2, .off = 2 * per_slot },
++    };
++    const sp_plan = try fw.buildGlobalStripes(&c, false, 0, 210, heads, group, slots, 139, &short_segs);
++    try std.testing.expectEqual(@as(usize, 3), sp_plan.n_stripes);
++    try std.testing.expect(sp_plan.meta[0].allow_split);
++    try std.testing.expect(sp_plan.meta[1].allow_split);
++    try std.testing.expect(!sp_plan.meta[2].allow_split);
++    try std.testing.expectEqual(kernels.tileCount(56, group), sp_plan.nm);
+ }
+ 
+ test "forward: layoutFull aligns async_conv to 16 bytes for int4 LDG.E.128 even when nt is odd" {
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 33f5f64a7..7ae092fe9 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -292,6 +292,27 @@ pub const Lanes = struct {
+         return false;
+     }
+ 
++/// Minimum uncached token delta per stream for `prefill_many` batching.
++/// Packing prompts shorter than `experts.prompt_from` (128) into a larger batch crosses multiple solo-vs-batched
++/// numerical boundaries (`n >= 16` q8_tc->cuBLASLt & mix_rows_pre_v, `n > 32` route_batch->router_gemm & cuBLASLt
++/// heuristic algo switch at m=32/96, `n > 64` split BF16->FP8 attention, `n >= 128` BF16/EXL3->MXFP8).
++/// Keeping `< 128`-token prompts on solo `prefillChunk` guarantees 0-ULP `conc=1 == conc=N` parity while preserving
++/// full `prefill_many` packing for multi-hundred-token warm turns (`>= 128` rows each, e.g. 4x500..4x1024).
++pub const prefill_many_min_rows: usize = @import("experts.zig").prompt_from;
++
++/// Pure eligibility check for `prefill_many`: >= 2 streams, each uncached delta >= `prefill_many_min_rows`,
++/// and total uncached rows <= `pass_rows`.
++pub fn prefillManyEligible(deltas: []const usize, pass_rows: usize) bool {
++    if (deltas.len < 2 or deltas.len > engine.max_shared) return false;
++    var total: usize = 0;
++    for (deltas) |d| {
++        if (d < prefill_many_min_rows) return false;
++        total += d;
++        if (total > pass_rows) return false;
++    }
++    return true;
++}
++
+     /// Several prompts or resumed warm-turns in one Forward.stage pass (up to `pass_rows` total uncached tokens).
+     /// Returns `false` with zero side effects if any stream is ineligible or the resolved delta exceeds `pass_rows`.
+     fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
+@@ -302,16 +323,16 @@ pub const Lanes = struct {
+         for (ss, 0..) |s, i| {
+             if (s.images.len > 0 or s.prompt_logprobs != null or s.isCancelled() or s.yields()) return false;
+             const len = s.prompt().len;
+-            if (len == 0 or len + s.max_new + max_win >= self.x.e.capacity) return false;
++            if (len < prefill_many_min_rows or len + s.max_new + max_win >= self.x.e.capacity) return false;
+             if (self.lanes.contains(s)) return false;
+             for (ss[0..i]) |prev| if (prev == s) return false;
+         }
+         var claimed: usize = 0;
+         var slots: [engine.max_shared]u32 = undefined;
+         var resumed: [engine.max_shared]?follow.Kept = undefined;
++        var deltas: [engine.max_shared]usize = undefined;
+         var saved_reuse_failed: [engine.max_shared]bool = undefined;
+         var saved_reuse_error: [engine.max_shared]?anyerror = undefined;
+-        var total_rows: usize = 0;
+         var committed = false;
+         defer if (!committed) {
+             for (ss[0..claimed], 0..) |s, i| {
+@@ -335,9 +356,9 @@ pub const Lanes = struct {
+             resumed[i] = self.resumeFrom(s, s.prompt().len, l.slot);
+             const start: usize = if (resumed[i]) |r| r.at else 0;
+             if (start >= s.prompt().len) return false;
+-            total_rows += s.prompt().len - start;
+-            if (total_rows > self.x.e.pass_rows) return false;
++            deltas[i] = s.prompt().len - start;
+         }
++        if (!prefillManyEligible(deltas[0..ss.len], self.x.e.pass_rows)) return false;
+         var parts: [engine.max_shared]engine.PromptPart = undefined;
+         var firsts: [engine.max_shared]u32 = undefined;
+         for (ss, 0..) |s, i| {
+@@ -669,6 +690,24 @@ test "lanes: detached CoW snapshot resumes on any free slot without SnapshotElse
+     try std.testing.expectEqual(@as(?anyerror, error.SnapshotElsewhere), s2.reuse_error);
+ }
+ 
++test "lanes: prefillManyEligible rejects <128-row items for 0-ULP conc parity and packs >=128-row warm turns" {
++    // conc_parity short prompts (26..56 uncached tokens + distractors): must run solo to avoid crossing
++    // q8_tc/cuBLASLt(16), route_batch/cuBLASLt-algo(32/96), split-attn(64), and MXFP8(128) boundaries.
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 26, 30 }, 4096));
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 26, 30, 35, 30 }, 4096));
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 56, 30, 35, 30 }, 4096));
++    // Mixed short + long must still reject so the short prompt never downgrades to MXFP8/FP8.
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 56, 500 }, 4096));
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 127, 128 }, 4096));
++    // Single item or over budget rejected.
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{500}, 4096));
++    try std.testing.expect(!Lanes.prefillManyEligible(&.{ 2048, 2049 }, 4096));
++    // Warm turns >= 128 rows each pack cleanly up to pass_rows.
++    try std.testing.expect(Lanes.prefillManyEligible(&.{ 128, 128 }, 4096));
++    try std.testing.expect(Lanes.prefillManyEligible(&.{ 500, 500, 500, 500 }, 4096));
++    try std.testing.expect(Lanes.prefillManyEligible(&.{ 1024, 1024, 1024, 1024 }, 4096));
++}
++
+ test "lanes: effectiveChunkLimit keeps solo conc=1 at full pass_rows and bounds conc>1 to interactive_chunk" {
+     try std.testing.expectEqual(@as(usize, 4096), effectiveChunkLimit(4096, 2048, false, 0));
+     try std.testing.expectEqual(@as(usize, 2048), effectiveChunkLimit(4096, 2048, true, 0));
+-- 
+2.43.0
+

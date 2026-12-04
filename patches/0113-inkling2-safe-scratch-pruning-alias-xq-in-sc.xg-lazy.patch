@@ -1,0 +1,387 @@
+From a3155c0daf493655e0949522718606f2788f3357 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 04:23:48 +0500
+Subject: [PATCH 105/110] inkling2: safe scratch pruning (alias xq in sc.xg,
+ lazy xu and lazy FP32 bp.gathered/ao/moe)
+
+---
+ zig/src/families/inkling2/experts.zig | 105 +++++++++++++++++--
+ zig/src/families/inkling2/forward.zig | 143 +++++++++++++++++++++++---
+ 2 files changed, 226 insertions(+), 22 deletions(-)
+
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index dca062711..5df2996be 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -201,10 +201,11 @@ fn planBytes(l: ex.Layer, rows: usize, slots: usize) usize {
+ /// partials) is only carved for a grouped call, past xd, and is sized for the most rows a grouped call takes.
+ pub const Scratch = struct {
+     plan: u64, // the item plan for `rows` rows (planSizes)
+-    body: u64, // the call's xg | xu (y over both), xd, then z on the grouped kernels
++    body: u64, // the call's xg | xu (y over both), xd, then z on the grouped kernels (compact omits xu for tiled MXFP8)
+     rows: usize, // the most rows a call takes
+     slots: usize, // slots a row, at most 32
+     grouped_rows: usize, // the most rows a call takes on the grouped kernels (z holds those partials)
++    has_xu: bool = true, // false when compact MXFP8 scratch omits xu (lazy upgrade via Buffers.ensureExsFull on fallback)
+ };
+ 
+ /// The grouped kernels' K-split partials of one pair, in fp32 elements (core's z).
+@@ -222,6 +223,14 @@ fn bodyBytes(l: ex.Layer, pairs: usize, with_z: bool) !usize {
+     return n;
+ }
+ 
++/// Compact MXFP8 tiled body bytes at `pairs` pairs: keeps xg (aliased by xq/xsc during gu, then BF16 y during mx_dn),
++/// omits xu (saving pairs * dims * 2 = 576 MiB @ 8192 rows, 288 MiB @ 4096 rows), keeps xd + fuse counters.
++fn bodyBytesCompact(l: ex.Layer, pairs: usize) usize {
++    var n = align256(pairs * l.dims * 2) + align256(pairs * l.width * 2);
++    if (fuseFromEnv() catch false) n += fuseBytes(l, pairs);
++    return n;
++}
++
+ /// TF_INKLING2_DOWN_FUSE (opt-in): a tiled call's down sums each row's slots in its epilogue (completion counters a
+ /// (row, 256-column block), the combine's order and bits; after MiaAI-Lab GLM-5.3-DERISKED-Cyber 0208 and Matt
+ /// Mastracci's fused expert combine). Kernels.load and the scratch sizing read it alike.
+@@ -263,11 +272,47 @@ pub fn scratchBytes(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize)
+     return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
+ }
+ 
++/// Compact scratch bytes omitting `xu` on the tiled MXFP8 path (keeps `xg` for aliased `xq`/`xsc` -> BF16 `sc.y`,
++/// and keeps full `grouped_rows` body with `z` so grouped decode calls <= grouped_rows fit without reallocation).
++pub fn scratchBytesCompact(l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !usize {
++    if (grouped_rows > rows) return error.BadExperts;
++    const tiled = if (grouped_rows < rows) bodyBytesCompact(l, rows * slots) else 0;
++    return planBytes(l, rows, slots) + @max(tiled, try bodyBytes(l, grouped_rows * slots, true));
++}
++
+ /// The scratch over one allocation of scratchBytes() at `base`.
+ pub fn scratch(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
+     if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
+     _ = try zPair(l); // the tiles exist
+-    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows };
++    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = true };
++}
++
++/// Compact scratch over one allocation of scratchBytesCompact() at `base` (no `xu` on tiled calls).
++pub fn scratchCompact(base: u64, l: ex.Layer, rows: usize, slots: usize, grouped_rows: usize) !Scratch {
++    if (grouped_rows > rows or slots < 1 or slots > 32) return error.BadExperts;
++    _ = try zPair(l); // the tiles exist
++    return .{ .plan = base, .body = base + planBytes(l, rows, slots), .rows = rows, .slots = slots, .grouped_rows = grouped_rows, .has_xu = false };
++}
++
++/// Whether `runPromptWith` for this layer/call uses the compact MXFP8 path (`fused_rot_q && use_mx_dn`),
++/// aliasing `xq`/`xsc` into `sc.xg` (dead before `mx_dn` writes BF16 `sc.y`) and never touching `sc.xu`.
++pub fn usesCompactMxfp8(e: *const Kernels, l: ex.Layer, rows: usize, slots: usize, combine: bool, allow_mxfp8: bool) bool {
++    const f = e.fast orelse return false;
++    if (!allow_mxfp8 or e.mxfp8 == null or !combine or !promptable(l, rows)) return false;
++    const wide = rows >= prompt128_from and f.wide != null;
++    if (wide) return false;
++    const shared = f.rot_rows != null and l.shared_gu_in;
++    if (!shared or f.dn_fuse == null or slots != 8 or l.dims % 256 != 0 or l.dims > 4608 or l.width / 128 > 16) return false;
++    const kg = promptWidth(l.uniform_k2_gu) orelse return false;
++    const kd = promptWidth(l.uniform_k2_d) orelse return false;
++    return (kg == 0 or kg == 1) and (kd == 0 or kd == 1 or kd == 2);
++}
++
++/// Whether `runMaybeBf16With` with `want_bf16=true` writes BF16 directly to `out` (never needing FP32 `bp.gathered`).
++pub fn willWriteBf16(e: *const Kernels, l: ex.Layer, rows: usize, slots: usize, want_bf16: bool, allow_mxfp8: bool) bool {
++    if (!want_bf16) return false;
++    if (promptable(l, rows)) return usesCompactMxfp8(e, l, rows, slots, true, allow_mxfp8);
++    return e.hasCombineBf16();
+ }
+ 
+ /// Where the plan sits in the scratch.
+@@ -281,11 +326,15 @@ fn planAt(l: ex.Layer, sc: Scratch) grouped.Plan {
+     return .{ .members = ptr[0], .items = ptr[1], .counts = ptr[2], .rank = ptr[3], .hist = ptr[4] };
+ }
+ 
+-/// Core's buffers for a call of `rows` rows: xg, xu, xd and y (over xg|xu), z only on the grouped kernels.
+-/// ids, count and members stay 0: the item plan (planAt) stands in for them, so core never reads them.
++/// Core's buffers for a call of `rows` rows: xg, xu (omitted when !sc.has_xu and !with_z), xd and y (over xg or xg|xu),
++/// z only on the grouped kernels. ids, count and members stay 0: the item plan (planAt) stands in for them.
+ fn carve(l: ex.Layer, sc: Scratch, rows: usize, with_z: bool) !ex.Scratch {
+     const p = rows * sc.slots;
+     const xg = sc.body;
++    if (!with_z and !sc.has_xu) {
++        const xd = xg + align256(p * l.dims * 2);
++        return .{ .xg = xg, .xu = 0, .xd = xd, .z = 0, .y = xg, .ids = 0, .count = 0, .members = 0, .rows = sc.rows, .slots = sc.slots };
++    }
+     const xu = xg + align256(p * l.dims * 2);
+     const xd = xu + align256(p * l.dims * 2);
+     const z = if (with_z) xd + align256(p * l.width * 2) else 0;
+@@ -432,6 +481,9 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     const use_mx_gu = allow_mxfp8 and e.mxfp8 != null and shared and wide == null and (kg == 0 or kg == 1);
+     const use_mx_dn = use_mx_gu and can_dn_fuse and (kd == 0 or kd == 1 or kd == 2) and l.width / 128 <= 16;
+     const fused_rot_q = use_mx_gu and l.dims <= 4608;
++    // Compact scratch (sc.xu == 0) is strictly valid only on the fused_rot_q + use_mx_dn path (xq/xsc alias sc.xg,
++    // dead before mx_dn writes BF16 sc.y into sc.xg; sc.xu is never read or written). Fail closed otherwise.
++    if (sc.xu == 0 and !(fused_rot_q and use_mx_dn)) return error.BadExperts;
+     if (!fused_rot_q) {
+         if (shared) {
+             try go(f.rot_rows.?, s, .{ rows, l.dims / 128, 1 }, 32, .{ x, int(x_stride), @as(i32, @backingInt(ex.DType.bf16)), l.suh_g, sc.xg, int(l.dims) });
+@@ -441,8 +493,9 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+     }
+     if (use_mx_gu) {
+         const mx = e.mxfp8.?;
+-        const xq = sc.xu;
+-        const xsc = sc.xu + align256(rows * l.dims);
++        // Alias xq/xsc into sc.xg when fused_rot_q is active (sc.xg is unused until mx_dn writes sc.y in stream order).
++        const xq = if (fused_rot_q) sc.xg else sc.xu;
++        const xsc = xq + align256(rows * l.dims);
+         if (fused_rot_q) {
+             try go(mx.rot_quant, s, .{ rows, 1, 1 }, 256, .{ x, int(x_stride), l.suh_g, xq, xsc, int(rows), int(l.dims) });
+         } else {
+@@ -635,3 +688,43 @@ test "experts: a 4,096-row pass carves inside its scratch, and 128-member items
+     try std.testing.expect(try scratchBytes(l, 2048, 8, prompt_from - 1) <= 360_000_000);
+     try std.testing.expect(bytes <= 690_000_000);
+ }
++
++test "experts: safe compact MXFP8 scratch omits xu (576 MiB saved @ 8K), aliases xq/xsc in sc.xg with zero overlap" {
++    var l = std.mem.zeroes(ex.Layer);
++    l.experts = 384;
++    l.dims = 4608;
++    l.width = 1152;
++    l.codebook = .mcg;
++    l.shared_gu_in = true;
++    l.uniform_k2_gu = 4;
++    l.uniform_k2_d = 6;
++    const full_8k = try scratchBytes(l, 8192, 8, prompt_from - 1);
++    const compact_8k = try scratchBytesCompact(l, 8192, 8, prompt_from - 1);
++    // Exact xu savings at 8192 rows: 8192 * 8 * 4608 * 2 = 603,979,776 B (576 MiB).
++    try std.testing.expectEqual(@as(usize, 8192 * 8 * 4608 * 2), full_8k - compact_8k);
++    const full_4k = try scratchBytes(l, 4096, 8, prompt_from - 1);
++    const compact_4k = try scratchBytesCompact(l, 4096, 8, prompt_from - 1);
++    try std.testing.expectEqual(@as(usize, 4096 * 8 * 4608 * 2), full_4k - compact_4k);
++    const sc = try scratchCompact(0, l, 8192, 8, prompt_from - 1);
++    try std.testing.expect(!sc.has_xu);
++    for ([_]usize{ 1, 64, 127, 128, 2048, 4096, 8192 }) |rows| {
++        const z = rows < prompt_from;
++        const c = try carve(l, sc, rows, z);
++        const p = rows * 8;
++        try std.testing.expectEqual(c.xg, c.y);
++        if (z) {
++            // Grouped calls <= grouped_rows keep full xg | xu | xd | z inside compact body with zero reallocation.
++            try std.testing.expect(c.xu >= c.xg + p * l.dims * 2);
++            try std.testing.expect(c.xd >= c.xu + p * l.dims * 2);
++            try std.testing.expect(c.z + (try zPair(l)) * p * 4 <= compact_8k);
++        } else {
++            // Tiled MXFP8 calls omit xu: xq|xsc fit inside sc.xg before mx_dn writes BF16 sc.y == sc.xg.
++            try std.testing.expectEqual(@as(u64, 0), c.xu);
++            const xq_end = c.xg + align256(rows * l.dims) + align256(rows);
++            try std.testing.expect(xq_end <= c.xd);
++            try std.testing.expect(c.y + p * l.dims * 2 <= c.xd);
++            const xd_end = c.xd + align256(p * l.width * 2) + fuseBytes(l, p);
++            try std.testing.expect(xd_end <= compact_8k);
++        }
++    }
++}
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 6f939a64b..fc734e627 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -825,9 +825,16 @@ pub const Buffers = struct {
+     pick: u64 = 0,
+     wts: u64 = 0,
+     moe: u64 = 0,
+-    gathered: u64 = 0, // fp32 [world][rows][hidden]: every rank's partial of a site (world > 1)
++    gathered: u64 = 0, // fp32 [world][rows][hidden]: every rank's partial of a site (world > 1; lazy on BF16 RoCE prompt bufs)
++    ao_buf_idx: ?usize = null, // index in `bufs` when `ao` is BF16-sized (lazily upgraded to FP32 on fallback)
++    moe_buf_idx: ?usize = null, // index in `bufs` when `moe` is BF16-sized (lazily upgraded to FP32 on fallback)
++    ao_f32_bytes: usize = 0,
++    gathered_bytes: usize = 0,
+     exs: experts.Scratch = undefined,
+     exs_body_bytes: usize = 0,
++    exs_buf_idx: ?usize = null, // index in `bufs` when `exs` omits `xu` (lazily upgraded via ensureExsFull on non-MXFP8 fallback)
++    exs_full_bytes: usize = 0,
++    exs_layer: ?cuda.exl3_experts.Layer = null,
+     moe_modelopt_scratch: u64 = 0,
+     moe_modelopt_scratch_bytes: usize = 0,
+     preexp_slab_on: bool = true,
+@@ -880,12 +887,32 @@ pub const Buffers = struct {
+             break :blk .{ .o = try A(&b, d, slots * hd * 4), .ml = try A(&b, d, slots * 8), .slots = slots };
+         };
+         b.att = try A(&b, d, n * s.heads * hd * 2);
+-        b.ao = try A(&b, d, n * h * 4);
++        // On multi-rank prompt buffers (n > 128, never CUDA-graphed), in-place BF16 RoCE AR uses only BF16 ao/moe
++        // and never touches FP32 `gathered` (saving 288 + 144 = 432 MiB/rank @ 8192 TP2). Lazily upgraded on fallback.
++        const defer_fp32_gather = w.share.world > 1 and n > 128;
++        b.ao_f32_bytes = n * h * 4;
++        if (defer_fp32_gather) {
++            b.ao_buf_idx = b.bufs.items.len;
++            b.ao = try A(&b, d, n * h * 2);
++        } else {
++            b.ao = try A(&b, d, n * h * 4);
++        }
+         b.scores = try A(&b, d, n * @as(usize, c.experts) * 4);
+         b.pick = try A(&b, d, n * c.topk * 4);
+         b.wts = try A(&b, d, n * c.topk * 4);
+-        b.moe = try A(&b, d, n * h * 4);
+-        if (w.share.world > 1) b.gathered = try A(&b, d, w.share.world * n * h * 4);
++        if (defer_fp32_gather) {
++            b.moe_buf_idx = b.bufs.items.len;
++            b.moe = try A(&b, d, n * h * 2);
++        } else {
++            b.moe = try A(&b, d, n * h * 4);
++        }
++        if (w.share.world > 1) {
++            if (defer_fp32_gather) {
++                b.gathered_bytes = w.share.world * n * h * 4;
++            } else {
++                b.gathered = try A(&b, d, w.share.world * n * h * 4);
++            }
++        }
+         switch (w.layers[0].experts) {
+             .exl3 => |ex| {
+                 var ls: std.ArrayList(cuda.exl3_experts.Layer) = .empty;
+@@ -900,10 +927,30 @@ pub const Buffers = struct {
+                 const er = if (experts.groupedRows(ls.items, fast, n) < n) n else @min(n, expert_rows);
+                 b.expert_rows = er;
+                 const gr = experts.groupedRows(ls.items, fast, er);
+-                const exs_total = try experts.scratchBytes(ex.layer, er, c.topk, gr);
+-                const exs_base = try A(&b, d, exs_total);
+-                b.exs = try experts.scratch(exs_base, ex.layer, er, c.topk, gr);
+-                b.exs_body_bytes = exs_total - (b.exs.body - exs_base);
++                const exs_full = try experts.scratchBytes(ex.layer, er, c.topk, gr);
++                const mxfp8_env = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true);
++                const can_compact = blk: {
++                    if (n <= 128 or gr >= er or !mxfp8_env or !(try experts.fuseFromEnv()) or c.topk != 8) break :blk false;
++                    if (try d.currentCapability() < 120) break :blk false;
++                    for (ls.items) |ly| {
++                        if (!ly.shared_gu_in or ly.dims > 4608 or ly.dims % 256 != 0 or ly.width / 128 > 16) break :blk false;
++                        if ((ly.uniform_k2_gu != 4 and ly.uniform_k2_gu != 6) or (ly.uniform_k2_d != 4 and ly.uniform_k2_d != 6 and ly.uniform_k2_d != 8)) break :blk false;
++                    }
++                    break :blk true;
++                };
++                if (can_compact) {
++                    const exs_compact = try experts.scratchBytesCompact(ex.layer, er, c.topk, gr);
++                    b.exs_buf_idx = b.bufs.items.len;
++                    b.exs_full_bytes = exs_full;
++                    b.exs_layer = ex.layer;
++                    const exs_base = try A(&b, d, exs_compact);
++                    b.exs = try experts.scratchCompact(exs_base, ex.layer, er, c.topk, gr);
++                    b.exs_body_bytes = exs_compact - (b.exs.body - exs_base);
++                } else {
++                    const exs_base = try A(&b, d, exs_full);
++                    b.exs = try experts.scratch(exs_base, ex.layer, er, c.topk, gr);
++                    b.exs_body_bytes = exs_full - (b.exs.body - exs_base);
++                }
+             },
+             .modelopt => {
+                 const mb = try modelopt.scratchBytes(@min(n, expert_rows), c.topk, h, w.share.inter.len());
+@@ -926,6 +973,52 @@ pub const Buffers = struct {
+         return b;
+     }
+ 
++    /// Lazily allocate FP32 `gathered` and upgrade BF16-pruned `ao`/`moe` to FP32 when a prompt call falls back off
++    /// in-place BF16 RoCE (e.g. TF_ROCE=0, TF_INKLING2_ROCE_AR_BF16=0, or NCCL-only). Never called inside a graph.
++    pub fn ensureFp32Fallback(b: *Buffers, d: *const cuda.Driver, s: cuda.Stream) !void {
++        const need = b.ao_buf_idx != null or b.moe_buf_idx != null or (b.gathered == 0 and b.gathered_bytes > 0);
++        if (!need) return;
++        try s.synchronize();
++        if (b.ao_buf_idx) |idx| {
++            var nb = try Buf.alloc(d, @max(b.ao_f32_bytes, 256));
++            errdefer nb.free();
++            try nb.fill8(0, null);
++            b.bufs.items[idx].free();
++            b.bufs.items[idx] = nb;
++            b.ao = nb.ptr;
++            b.ao_buf_idx = null;
++        }
++        if (b.moe_buf_idx) |idx| {
++            var nb = try Buf.alloc(d, @max(b.ao_f32_bytes, 256));
++            errdefer nb.free();
++            try nb.fill8(0, null);
++            b.bufs.items[idx].free();
++            b.bufs.items[idx] = nb;
++            b.moe = nb.ptr;
++            b.moe_buf_idx = null;
++        }
++        if (b.gathered == 0 and b.gathered_bytes > 0) {
++            b.gathered = try alloc(d, &b.bufs, b.gpa, b.gathered_bytes);
++        }
++    }
++
++    /// Lazily grow compact MXFP8 expert scratch (`!exs.has_xu`) to full size (with `xu`) when a tiled call falls back
++    /// off `fused_rot_q && use_mx_dn` (e.g. TF_INKLING2_EXL3_PROMPT_MXFP8=0 or runSplit). Never called inside a graph.
++    pub fn ensureExsFull(b: *Buffers, d: *const cuda.Driver, s: cuda.Stream) !void {
++        if (b.exs.has_xu) return;
++        const idx = b.exs_buf_idx orelse return;
++        const ly = b.exs_layer orelse return;
++        try s.synchronize();
++        var nb = try Buf.alloc(d, @max(b.exs_full_bytes, 256));
++        errdefer nb.free();
++        try nb.fill8(0, null);
++        b.bufs.items[idx].free();
++        b.bufs.items[idx] = nb;
++        b.exs = try experts.scratch(nb.ptr, ly, b.exs.rows, b.exs.slots, b.exs.grouped_rows);
++        b.exs_body_bytes = b.exs_full_bytes - (b.exs.body - nb.ptr);
++        b.exs_buf_idx = null;
++    }
++
+     pub fn deinit(b: *Buffers) void {
+         for (b.bufs.items) |*x| x.free();
+         b.bufs.deinit(b.gpa);
+@@ -1876,6 +1969,7 @@ pub const Forward = struct {
+                     }
+                 }
+                 const ar_bf16 = f.canRoceAr(n);
++                if (!ar_bf16 and f.w.share.world > 1) try b.ensureFp32Fallback(f.d, s);
+                 if (mxfp8_o and ar_bf16) {
+                     const g = &f.m.bf16_gemm.?;
+                     const wo = a.o.q8;
+@@ -1918,7 +2012,6 @@ pub const Forward = struct {
+                 try ops.rowdot(k, s, b.normed, l.router, b.scores, n, c.experts, h, false, true);
+                 try ops.topk(k, s, b.scores, l.bias, b.pick, b.wts, n, c.experts, c.topk, c.route_scale);
+             }
+-            const out = f.slot(b.moe, n);
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+             var pending: ?experts.Combine = null;
+             const piped = f.pipes(n) and b.expert_rows >= n and l.experts == .exl3;
+@@ -1927,7 +2020,20 @@ pub const Forward = struct {
+             const ex_step: usize = if (f.decode and l.experts == .exl3 and b.exs.grouped_rows > 0) @min(b.expert_rows, b.exs.grouped_rows) else b.expert_rows;
+             const want_moe_bf16 = !piped and f.canRoceAr(n) and l.experts == .exl3 and
+                 (b.expert_rows >= n or (f.decode and f.m.experts.hasCombineBf16()));
+-            const out_elem_bytes: usize = if (want_moe_bf16 and f.decode and f.m.experts.hasCombineBf16()) 2 else 4;
++            const moe_direct_bf16 = switch (l.experts) {
++                .exl3 => |ex| want_moe_bf16 and blk: {
++                    var check_r0: usize = 0;
++                    while (check_r0 < n) : (check_r0 += ex_step) {
++                        const cw = @min(ex_step, n - check_r0);
++                        if (!experts.willWriteBf16(&f.m.experts, ex.layer, cw, c.topk, true, !f.decode)) break :blk false;
++                    }
++                    break :blk true;
++                },
++                .modelopt => false,
++            };
++            if (!moe_direct_bf16 and f.w.share.world > 1) try b.ensureFp32Fallback(f.d, s);
++            const out = if (moe_direct_bf16) b.moe else f.slot(b.moe, n);
++            const out_elem_bytes: usize = if (moe_direct_bf16) 2 else 4;
+             var moe_is_bf16 = false;
+             var r0: usize = 0;
+             while (r0 < n) : (r0 += ex_step) {
+@@ -1935,12 +2041,17 @@ pub const Forward = struct {
+                 const caps: experts.Caps = .{ .gate = c.gate_softcap, .up = c.up_softcap };
+                 const sel = r0 * c.topk * 4;
+                 switch (l.experts) {
+-                    .exl3 => |ex| if (piped) {
+-                        pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
+-                    } else if (want_moe_bf16) {
+-                        moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * out_elem_bytes, b.exs, true, !f.decode);
+-                    } else {
+-                        _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
++                    .exl3 => |ex| {
++                        if (!b.exs.has_xu and w >= experts.prompt_from and (piped or !experts.usesCompactMxfp8(&f.m.experts, ex.layer, w, c.topk, true, !f.decode))) {
++                            try b.ensureExsFull(f.d, s);
++                        }
++                        if (piped) {
++                            pending = try experts.runSplit(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs);
++                        } else if (moe_direct_bf16) {
++                            moe_is_bf16 = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * out_elem_bytes, b.exs, true, !f.decode);
++                        } else {
++                            _ = try experts.runMaybeBf16With(&f.m.experts, s, ex.layer, caps, ex.bits, b.normed + r0 * h * 2, h, .bf16, b.pick + sel, b.wts + sel, w, out + r0 * h * 4, b.exs, false, !f.decode);
++                        }
+                     },
+                     .modelopt => |ml| if (f.decode)
+                         try modelopt.runF32Decode(&f.m.moe_modelopt.?, s, ml, caps, b.normed + r0 * h * 2, h, b.pick + sel, b.wts + sel, w, c.topk, out + r0 * h * 4, b.moe_modelopt_scratch)
+-- 
+2.43.0
+

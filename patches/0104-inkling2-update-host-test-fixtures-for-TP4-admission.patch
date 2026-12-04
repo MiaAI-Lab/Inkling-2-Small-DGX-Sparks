@@ -1,0 +1,73 @@
+From 0aeec9c8ce62e973c3caf080304a580b7f88388b Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Thu, 3 Dec 2026 21:57:52 +0500
+Subject: [PATCH 095/101] inkling2: update host test fixtures for TP4
+ admission, LayerExperts union, and Kernels fields
+
+---
+ zig/src/families/inkling2/admit_test.zig   | 3 ++-
+ zig/src/families/inkling2/forward_test.zig | 2 +-
+ zig/src/families/inkling2/kernels_test.zig | 6 +++---
+ 3 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/inkling2/admit_test.zig b/zig/src/families/inkling2/admit_test.zig
+index 96c8a27cb..235eb9162 100644
+--- a/zig/src/families/inkling2/admit_test.zig
++++ b/zig/src/families/inkling2/admit_test.zig
+@@ -30,7 +30,8 @@ test "inkling2 admission: GB10 at two ranks only, read from the device before an
+     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+     Fake.sm = 121;
+     try admit.check(&ctx, 2);
+-    for ([_]usize{ 1, 3, 4 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
++    try admit.check(&ctx, 4);
++    for ([_]usize{ 1, 3, 8 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
+     for ([_]u32{ 80, 90, 100, 120, 122 }) |sm| {
+         Fake.sm = sm;
+         try t.expectError(error.Inkling2RequiresSm121, admit.check(&ctx, 2));
+diff --git a/zig/src/families/inkling2/forward_test.zig b/zig/src/families/inkling2/forward_test.zig
+index d7afa492a..f6dc1d7ec 100644
+--- a/zig/src/families/inkling2/forward_test.zig
++++ b/zig/src/families/inkling2/forward_test.zig
+@@ -42,7 +42,7 @@ test "forward: a call's scratch frees exactly what it made when any one of its a
+     var w: weights.Weights = .{ .gpa = gpa, .d = &d, .config = try cfg.parse(gpa, @embedFile("fixtures/config.json")), .share = undefined };
+     w.share = try shard.Share.of(&w.config, 201088, 0, 2);
+     var layer: weights.Layer = undefined;
+-    layer.experts = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = w.config.experts, .dims = w.config.hidden, .width = 1152, .codebook = .mul1 };
++    layer.experts = .{ .exl3 = .{ .layer = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = w.config.experts, .dims = w.config.hidden, .width = 1152, .codebook = .mul1 }, .bits = .{ .lo = 4, .hi = 4 } } };
+     w.layers = (&layer)[0..1];
+     const shape: fw.Shape = .{ .rows = 8, .context = 4096, .heads = 6, .kv = 1 };
+     Fake.reset(0);
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index d325c3a23..12d5dc2b2 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -60,7 +60,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .db = .off };
++    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .attn_prompt4_fp8 = fun.of(&d, 6), .expand_kv4_fp8 = fun.of(&d, 6), .attn_prompt4_fp8_preexp = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .attn_sl_prompt4 = fun.of(&d, 6), .db = .off };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
+     const l = k.Layer.global(1048576);
+@@ -106,7 +106,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     try t.expectEqual([3]u32{ 32, 128, 128 }, Fake.blocks[4..7].*);
+     try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, four, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 96, 4, 64 }, Fake.grids[5]);
+-    try t.expectEqual(@as(u32, 98304), Fake.shared[5]);
++    try t.expectEqual(@as(u32, k.prompt4_shared), Fake.shared[5]);
+ }
+ 
+ test "inkling2 kernels: a stream's caches are 256 bytes a key head and token" {
+@@ -188,7 +188,7 @@ test "inkling2 kernels: decode attention takes the prefetching kernels by cache
+         }
+     };
+     const x = fun.of(&d, 1);
+-    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .db = .auto, .sms = 48 };
++    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .attn_prompt4_fp8 = x, .expand_kv4_fp8 = x, .attn_prompt4_fp8_preexp = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .attn_sl_prompt4 = fun.of(&d, 3), .db = .auto, .sms = 48 };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 2, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 2, .last_pos = 70000, .streams = 2 };
+     const l = k.Layer.global(131072);
+-- 
+2.43.0
+

@@ -1,0 +1,113 @@
+From 98e87a1b001d0fc9234b7dc0d7487e4a56d5a6f3 Mon Sep 17 00:00:00 2001
+From: aleka07 <alikhan.amirkhan@gmail.com>
+Date: Fri, 4 Dec 2026 04:35:36 +0500
+Subject: [PATCH 109/110] inkling2: fetch chances/walk_host for coupled T>0
+ streams and size filtered topk_pairs gather to B
+
+Port of Ring 2 4d67bf7f0:
+- Add Drafter.shouldFetchChances so holdFn downloads chances and walk_host for coupled
+  T>0 streams (and skips sync+D2H only for uncoupled T>0 streams when trace is off).
+- Size split topk_pairs allGather and topk_join stride to active batch B instead of max_batch.
+---
+ zig/src/families/inkling2/dspark.zig | 36 ++++++++++++++++++++++------
+ 1 file changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 861618fe6..119e7f1c6 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -1155,6 +1155,16 @@ pub const Drafter = struct {
+         return true;
+     }
+ 
++    fn shouldFetchChances(chances_on: bool, tr: bool, coupled_sample: bool, items: []const dr.Hold) bool {
++        if (!chances_on) return false;
++        if (tr) return true;
++        for (items) |item| {
++            const sampled = if (item.sampling) |sm| sm.temperature > 0 else false;
++            if (!sampled or coupled_sample) return true;
++        }
++        return false;
++    }
++
+     fn sanitizeChance(p32: f32) f64 {
+         if (std.math.isNan(p32)) return 0.0;
+         return std.math.clamp(@as(f64, p32), 0.0, 1.0);
+@@ -1889,7 +1899,8 @@ pub const Drafter = struct {
+                 b.add(x.topk_parts);
+                 try go(if (x.phi_q4) x.k.vocab4_topk else x.k.vocab8_topk, x.s, .{ .x = @intCast(parts) }, 256, &b);
+                 if (x.split) |sp| {
+-                    const mine = x.topk_pairs + sp.rank * topk_pair_bytes;
++                    const shard_bytes = B * @sizeOf(DsparkShardTopK);
++                    const mine = x.topk_pairs + sp.rank * shard_bytes;
+                     var tl: cuda.Args = .{};
+                     tl.add(x.picks);
+                     tl.add(x.sums);
+@@ -1903,11 +1914,11 @@ pub const Drafter = struct {
+                     tl.add(@as(u64, 0));
+                     tl.add(@as(i32, block));
+                     try go(x.k.topk_local, x.s, .{ .x = @intCast(B) }, 256, &tl);
+-                    try sp.group.allGather(x.s, mine, x.topk_pairs, topk_pair_bytes);
++                    try sp.group.allGather(x.s, mine, x.topk_pairs, shard_bytes);
+                     var tj: cuda.Args = .{};
+                     tj.add(x.topk_pairs);
+                     tj.add(@as(i32, @intCast(sp.world)));
+-                    tj.add(@as(i32, max_batch));
++                    tj.add(@as(i32, @intCast(B)));
+                     tj.add(x.walk_sample_meta);
+                     tj.add(x.walks);
+                     tj.add(if (x.chances_on) x.chance_dev else @as(u64, 0));
+@@ -2092,7 +2103,8 @@ pub const Drafter = struct {
+                 };
+             }
+             try x.tell(.hold, nb, words[0 .. nb * hold_item_words]);
+-            const t0: ?u64 = if (@import("lanes.zig").trace()) @import("lanes.zig").clockNs() else null;
++            const tr = @import("lanes.zig").trace();
++            const t0: ?u64 = if (tr) @import("lanes.zig").clockNs() else null;
+             try x.encodeBatch(batch[0..nb]);
+             try x.walkBatch(batch[0..nb]);
+             if (t0) |t| {
+@@ -2102,12 +2114,12 @@ pub const Drafter = struct {
+                 const ns = @import("lanes.zig").clockNs() - t;
+                 std.log.info("hold streams={d} depth={d} ms={d:.3}", .{ nb, deepest, @as(f64, @floatFromInt(ns)) / 1e6 });
+             }
+-            if (x.chances_on) {
++            const need_chances = shouldFetchChances(x.chances_on, tr, x.coupled_sample, items[at..][0..nb]);
++            if (need_chances) {
+                 var cs: [max_batch][block]f32 = undefined;
+                 try x.s.synchronize();
+                 if (x.split) |sp| try sp.group.check();
+                 try cuda.memory.download(x.d, x.chance_dev, std.mem.sliceAsBytes(cs[0..nb]));
+-                const tr = @import("lanes.zig").trace();
+                 for (batch[0..nb], cs[0..nb]) |b, c| {
+                     b.l.chance = c;
+                     b.l.chance_n = @intCast(b.n);
+@@ -2116,7 +2128,10 @@ pub const Drafter = struct {
+                     if (tr) std.log.info("dspark hold slot={d} n={d} p={d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4} {d:.4}", .{ b.l.slot, b.n, c[0], c[1], c[2], c[3], c[4], c[5], c[6] });
+                 }
+             } else {
+-                for (batch[0..nb]) |b| b.l.walk_ready = false;
++                for (batch[0..nb]) |b| {
++                    b.l.chance_n = 0;
++                    b.l.walk_ready = false;
++                }
+             }
+             for (batch[0..nb]) |b| {
+                 b.l.held = @intCast(b.n);
+@@ -2262,6 +2277,13 @@ test "dspark: stochastic chancesFn chains calibrated coupled probabilities and g
+     // When coupled sampling is disabled, T > 0 drafts are greedy against stochastic target -> chancesFn returns false.
+     d.coupled_sample = false;
+     try std.testing.expect(!try Drafter.chancesFn(&d, &s, &got));
++
++    // holdFn must fetch chances + walk_host for coupled T > 0 streams (and skip only uncoupled T > 0).
++    const sampled_hold = [_]dr.Hold{.{ .stream = &s, .pending = 1, .position = 2, .depth = 4, .sampling = s.sampling }};
++    try std.testing.expect(Drafter.shouldFetchChances(true, false, true, &sampled_hold));
++    try std.testing.expect(!Drafter.shouldFetchChances(true, false, false, &sampled_hold));
++    try std.testing.expect(Drafter.shouldFetchChances(true, true, false, &sampled_hold));
++    try std.testing.expect(!Drafter.shouldFetchChances(false, true, true, &sampled_hold));
+ }
+ 
+ /// tf_ink2s_better's order: the greater value, the lower id among equals.
+-- 
+2.43.0
+
