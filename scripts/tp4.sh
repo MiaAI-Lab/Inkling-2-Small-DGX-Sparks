@@ -170,6 +170,7 @@ for line in sys.stdin:
         nodes.setdefault(int(f[0]), []).append((f[1], f[2], ipaddress.ip_interface(f[3]), f[4]))
 ranks = [int(x) for x in sys.argv[1:]]
 linked = lambda e, others: any(e[2].network == o[2].network for o in others)
+links = {r: set() for r in ranks}
 for r in ranks:
     used = set()
     for s in ranks:
@@ -180,7 +181,13 @@ for r in ranks:
             if r < s:
                 print("missing", r, s)
             continue
+        links[r].add(s)
         used.update(id(e) for e in mine)
+        thcas = []
+        for e in mine:
+            if e[1] not in thcas:
+                thcas.append(e[1])
+        print("toward", r, s, ",".join(thcas))
         if r == 0:
             print("peer", s, min(o[2].ip for o in nodes[s] if linked(o, mine)))
     hcas, gids = [], set()
@@ -188,6 +195,28 @@ for r in ranks:
         if id(e) in used and e[1] not in hcas:
             hcas.append(e[1]); gids.add(e[3])
     print("rank", r, default.get(r) or "-", ",".join(hcas) or "-", gids.pop() if len(gids) == 1 else "-")
+def splits(n):
+    for r in ranks:
+        for s in links[r]:
+            mine = [e for e in nodes.get(r, []) if linked(e, nodes.get(s, []))]
+            theirs = [o for o in nodes.get(s, []) if linked(o, mine)]
+            nets = [ipaddress.ip_interface(f"{e[2].ip}/{n}").network for e in mine]
+            if len(set(nets)) != len(nets) or any(sum(o[2].ip in net for o in theirs) != 1 for net in nets):
+                return False
+    return True
+own = max((e[2].network.prefixlen for r in ranks for e in nodes.get(r, [])), default=32)
+pre = next((n for n in range(own, 31) if splits(n)), None)
+if pre is not None:
+    print("prefix", pre)
+if len(ranks) > 3 and all(len(links[r]) == 2 for r in ranks):
+    order = [ranks[0], min(links[ranks[0]])]
+    while len(order) <= len(ranks):
+        nxt = (links[order[-1]] - {order[-2]}).pop()
+        if nxt == order[0]:
+            break
+        order.append(nxt)
+    if len(order) == len(ranks):
+        print("ring", *order)
 ' "$@"
 }
 
@@ -216,9 +245,60 @@ for e in r0:
 ' "$@"
 }
 
-declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=()
+declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=() LINK_HEAD_ADDR=() LINK_WORKER_ADDR=() NODE_GRAPH=()
+declare -A TOWARD=()
+FABRIC=mesh
+RING_PREFIX=""
+
+tp4_graph_xml() {
+  local r=$1 prev=$2 k n d idx ch='' all toward xml
+  IFS=, read -r -a all <<<"${NODE_HCAS[r]}"
+  IFS=, read -r -a toward <<<"${TOWARD["$r $prev"]:-}"
+  (( ${#toward[@]} )) || die "Rank $r has no RoCE device toward rank $prev."
+  for (( k = 0; k < ${NCCL_CHANNELS:-4}; k++ )); do
+    d=${toward[k % ${#toward[@]}]}; idx=-1
+    for (( n = 0; n < ${#all[@]}; n++ )); do [[ "${all[n]}" == "$d" ]] && idx=$n; done
+    ch+="    <channel><net dev=\"$idx\"/><gpu dev=\"0\" rank=\"$r\"/><net dev=\"$idx\"/></channel>"$'\n'
+  done
+  xml="<graphs version=\"1\">"$'\n'
+  for k in "0 4" "1 3"; do
+    xml+="  <graph id=\"${k% *}\" pattern=\"${k#* }\" crossnic=\"1\" nchannels=\"${NCCL_CHANNELS:-4}\" speedintra=\"12\" speedinter=\"12\" latencyinter=\"0\" typeintra=\"LOC\" typeinter=\"P2C\" samechannels=\"1\">"$'\n'"$ch  </graph>"$'\n'
+  done
+  for k in "4 6" "2 3" "3 5"; do
+    xml+="  <graph id=\"${k% *}\" pattern=\"${k#* }\" crossnic=\"0\" nchannels=\"0\" speedintra=\"0\" speedinter=\"0\" latencyinter=\"0\" typeintra=\"LOC\" typeinter=\"LOC\" samechannels=\"0\"/>"$'\n'
+  done
+  printf '%s</graphs>\n' "$xml"
+}
+
+tp4_ring_graphs() {
+  local r prev path
+  for r in 0 $(worker_ids); do
+    prev=$(( (r + TP - 1) % TP ))
+    if (( r == 0 )); then
+      path="$STATE_DIR/nccl-graph-rank0"
+    else
+      path=$(wsh_n "$r" "mkdir -p \"\$HOME/.local/state/inkling2-small-tf\"; printf %s \"\$HOME/.local/state/inkling2-small-tf/nccl-graph-rank$r\"") \
+        || die "Could not reach $(whost "$r") to prepare its NCCL graph path."
+    fi
+    NODE_GRAPH[r]=$path
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then
+      log "DRY_RUN: rank $r NCCL ring graph -> $path.xml (toward rank $prev: ${TOWARD["$r $prev"]:-})"
+      continue
+    fi
+    if (( r == 0 )); then
+      mkdir -p "$STATE_DIR"
+      tp4_graph_xml "$r" "$prev" > "$path.xml"
+    else
+      tp4_graph_xml "$r" "$prev" | wssh_n "$r" bash -c "cat > $(printf '%q' "$path.xml")" \
+        || die "Could not write $path.xml on $(whost "$r")."
+      wssh_n "$r" test -s "$path.xml" \
+        || die "Rank $r NCCL graph $path.xml is empty on $(whost "$r")."
+    fi
+  done
+}
+
 tp4_detect_links() {
-  local i r kind a b c d pairs missing='' peer picked
+  local i r kind a b c d pairs missing='' peer picked ring=''
   local -a inv=()
   # MASTER_ADDR must be one of this machine's own addresses: rank 0 binds NCCL_COMM_ID's ports on it and every
   # worker routes to it. A non-local built-in default (any cluster but the recipe's) is re-picked from the CX7
@@ -249,16 +329,28 @@ tp4_detect_links() {
     case "$kind" in
       rank) NODE_DEV[a]=${SOCKET_IFNAME:-$b}; NODE_HCAS[a]=$c; NODE_GID[a]=$d; [[ "$d" != - ]] || NODE_GID[a]='' ;;
       peer) LINK_WORKER_ADDR[a]=$b ;;
+      toward) TOWARD["$a $b"]=$c ;;
+      prefix) RING_PREFIX=$a ;;
+      ring) ring="$a $b $c $d" ;;
       missing) missing+=" $a-$b" ;;
     esac
   done <<<"$pairs"
-  [[ -z "$missing" ]] || die "Some Sparks share no RoCE subnet (ranks$missing): check ConnectX-7 addresses."
+  if [[ "${FABRIC_EXPECT:-mesh}" == ring ]]; then
+    [[ -n "$ring" ]] || die "FABRIC_EXPECT=ring but ConnectX-7 links do not form a 4-node ring (missing:$missing)."
+    [[ "$ring" == "0 1 2 3" || "$ring" == "0 3 2 1" ]] || die "Ring order is '$ring', expected '0 1 2 3' (reorder WORKER1..WORKER3)."
+    FABRIC=ring
+    TF_ROCE="${TF_ROCE:-1}"
+  else
+    [[ -z "$missing" ]] || die "Some Sparks share no RoCE subnet (ranks$missing): check ConnectX-7 addresses."
+  fi
   local dev speed
   for r in $(seq 0 $(( TP - 1 ))); do
     read -r _ dev speed < <(grep '^bootdev ' <<<"${inv[r]}" || echo "bootdev - none")
     [[ "$dev" != - ]] || die "Rank $r has no interface toward MASTER_ADDR=$MASTER_ADDR."
-    [[ "$speed" != wireless ]] || die "Rank $r reaches MASTER_ADDR=$MASTER_ADDR over Wi-Fi ($dev); use a ConnectX-7 address (default 10.80.0.1)."
-    [[ "$speed" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) || die "Rank $r's route to MASTER_ADDR=$MASTER_ADDR is $dev at ${speed} Mb/s."
+    if [[ "$FABRIC" != ring ]]; then
+      [[ "$speed" != wireless ]] || die "Rank $r reaches MASTER_ADDR=$MASTER_ADDR over Wi-Fi ($dev); use a ConnectX-7 address (default 10.80.0.1)."
+      [[ "$speed" =~ ^[0-9]+$ ]] && (( speed >= 1000 )) || die "Rank $r's route to MASTER_ADDR=$MASTER_ADDR is $dev at ${speed} Mb/s."
+    fi
     NODE_DEV[r]=${SOCKET_IFNAME:-$dev}
   done
   for i in $(worker_ids); do
@@ -267,10 +359,14 @@ tp4_detect_links() {
     LINK_HEAD_ADDR[i]=$(ip -o -4 route get "$peer" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1)
     [[ -n "${LINK_HEAD_ADDR[i]:-}" ]] || die "No route from this Spark to $peer (rank $i)."
   done
+  if [[ "$FABRIC" == ring ]]; then
+    [[ "${RING_GRAPH:-1}" == 0 ]] || tp4_ring_graphs
+    log "Switchless ring ($ring): subnet prefix=${RING_PREFIX:-none}, NCCL_ALGO=Ring, TF_ROCE=${TF_ROCE}"
+  fi
   for r in $(seq 0 $(( TP - 1 ))); do
     [[ -n "${NODE_DEV[r]:-}" && "${NODE_DEV[r]}" != - ]] || die "Rank $r has no bootstrap interface; set SOCKET_IFNAME."
     [[ -n "${NODE_HCAS[r]:-}" && "${NODE_HCAS[r]}" != - ]] || die "Rank $r has no RoCE HCA on the shared subnet."
-    log "Fabric rank $r: HCAs=${NODE_HCAS[r]} GID=${NODE_GID[r]:-auto} bootstrap=${NODE_DEV[r]}"
+    log "Fabric rank $r: HCAs=${NODE_HCAS[r]} GID=${NODE_GID[r]:-auto} bootstrap=${NODE_DEV[r]}${NODE_GRAPH[r]:+ graph=${NODE_GRAPH[r]}.xml}"
   done
   tp4_check_rdma
 }
@@ -374,6 +470,11 @@ tp4_rank_env() {
   RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}") # every rank bootstraps on its route to MASTER_ADDR (CX7)
   [[ -z "${NODE_GID[r]:-}" ]] || RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
   [[ -z "${NCCL_PROTO:-}" ]] || RANK_ENV+=(-e "NCCL_PROTO=$NCCL_PROTO")
+  if [[ "$FABRIC" == ring ]]; then
+    RANK_ENV+=(-e "NCCL_ALGO=${NCCL_ALGO:-Ring}" -e NCCL_IB_MERGE_NICS=0 -e NCCL_CROSS_NIC=1 -e NCCL_IB_SUBNET_AWARE_ROUTING=1)
+    [[ -z "${NODE_GRAPH[r]:-}" ]] || RANK_ENV+=(-e NCCL_GRAPH_FILE=/nccl-graph.xml -v "${NODE_GRAPH[r]}.xml:/nccl-graph.xml:ro")
+    [[ -z "$RING_PREFIX" ]] || RANK_ENV+=(-e "NCCL_IB_SUBNET_PREFIX_LEN=${NCCL_IB_SUBNET_PREFIX_LEN:-$RING_PREFIX}")
+  fi
 }
 
 tp4_worker_mounts() {
