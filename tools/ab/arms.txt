@@ -24,8 +24,9 @@ ctl2     decode
 # (ROCE_AR_BF16=0) and overlap it. They change the reduction (fp32 ordered vs one-round bf16): a policy, shas may move.
 # Needs PR #12's 0091 (dspark-q4-reduced-f32). Without it, TF_INKLING2_ROCE_AR_BF16=0 kills rank 0 before ready
 # (CUDA_ERROR_ILLEGAL_ADDRESS while loading the DSpark drafter: the non-RoCE reduced() ran mm8f on 0063's INT4 weights).
-# With 0091 that config boots and serves (tested 2026-12-05), but decode acceptance drops (count: 77 -> 132 rounds per
-# 384 tokens). The roce0* arms stay commented out until 0091 is merged; uncomment them on a tree that includes it.
+# With 0091 only plain roce0 has been booted (2026-12-05); it serves. ROCE_AR_BF16=0 also moves decode (canRoceAr is
+# payload-gated): there decode was slower on different text, with lower acceptance (results on #12). Score these arms
+# on prefill only. The roce0* arms stay commented out until 0091 is merged; uncomment them on a tree that includes it.
 ctlp1     prefill
 # roce0     prefill TF_INKLING2_ROCE_AR_BF16=0
 # roce0pipe prefill TF_INKLING2_ROCE_AR_BF16=0 TF_INKLING2_MOE_PIPE=1
