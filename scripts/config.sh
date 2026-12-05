@@ -142,9 +142,9 @@ MAX_TOKENS="${MAX_TOKENS:-32768}"
 # long-prompt or many-concurrent-sampled loads. TP=4: off (Phase 4B: +8.5% 1x T=0, ties or loses 0.5-2.5% at T=0.7 and 4x).
 if [[ "$TP" == 2 ]]; then DRAFTS="${DRAFTS:-1}"; else DRAFTS="${DRAFTS:-0}"; fi
 # L2 staging (0018), the next layer's q prefetch (0014) and the grouped decode grid swap (0030) are engine defaults
-# since 0093. Phase 12, s28 TP=2: DRAFTS=0 1x prose 28.33 -> 28.91 (stage) -> 30.57 (+ 0019's merged grid, now the
+# since 0103. Phase 12, s28 TP=2: DRAFTS=0 1x prose 28.33 -> 28.91 (stage) -> 30.57 (+ 0019's merged grid, now the
 # engine default) -> 30.77 (+ q prefetch); with DRAFTS=1 staging then cost 2-3% (code 44.00 -> 43.05, count 69.48 ->
-# 67.21). 0093, on 0001-0089 (+ 2 local counter patches) at DRAFTS=1, greedy prose, 1x on token-identical reps:
+# 67.21). 0103, on 0001-0089 (+ 2 local counter patches) at DRAFTS=1, greedy prose, 1x on token-identical reps:
 # stage +1.1/+1.3%, swap +0.9/+0.9%, both +2.2%, q prefetch alone +0.4% (all three together not measured; code and
 # count not re-measured). Measured at TP=2 only, so TP=4 keeps all three off. Hints and CTA order only: the same bits
 # claimed.

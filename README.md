@@ -170,7 +170,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 ## Research directions (TP=2)
 
 Where optimisation time is most likely to pay next on two DGX Sparks (GB10), TP=2, ranked. The shares come from one
-nsys capture of both ranks (2026-12; engine `0001`–`0089` plus two local instrumentation patches, `0093`'s flags off,
+nsys capture of both ranks (2026-12; engine `0001`–`0089` plus two local instrumentation patches, `0103`'s flags off,
 `DRAFTS=1`, greedy prose). Tracing
 inflates kernel times, so read the shares, not the ms; the ranks agree to within 1%. An untraced x1 round is ~42 ms.
 "dsv41" is a sibling DeepSeek V4.1 TensorFold recipe on the same two GB10s; its patch numbers are its own. Inkling has
@@ -188,8 +188,8 @@ no indexer, compressor or Engram, so those dsv41 levers do not transfer.
 The GPU is busy 99.2% of the decode window and 99.7% of a 32K prefill. In a 32K prefill the EXL3 prompt experts are
 44.6% and `roce_allreduce_bf16` is 15.6% (922 calls, ~2.2 ms each), serial with compute.
 
-0. **Settle `0093` (L2 staging, q prefetch, decode grid swap).** *Ceiling:* in dsv41, turning its forward L2 prefetch
-   off cost 5.6–6.3% of a x1 round (2.2–2.5% at x4); here staging plus the swap measured +2.2%. *Evidence:* see `0093`'s
+0. **Settle `0103` (L2 staging, q prefetch, decode grid swap).** *Ceiling:* in dsv41, turning its forward L2 prefetch
+   off cost 5.6–6.3% of a x1 round (2.2–2.5% at x4); here staging plus the swap measured +2.2%. *Evidence:* see `0103`'s
    header; `L2_PREFETCH` is the weak one (+0.4%). *dsv41:* its paced-prefetch budget sweep (0283) found 8 and 32 MiB
    worse on the forward than 16 MiB (+2.9%, +1.3%), and on GB10 a concurrent prefetch stream cut GPU reads by 13–30%;
    `L2_PREFETCH` takes half the 24 MB L2. *First:* the same-bits checks with the flags on; then all three against
@@ -233,7 +233,7 @@ The GPU is busy 99.2% of the decode window and 99.7% of a 32K prefill. In a 32K 
 **Ruled out:** host gaps and launch latency (99.2% busy; dsv41's device-side accept, 0124, and PDL, 0126, were
 within ±0.5% on decode); NCCL environment knobs (dsv41 screen); `TF_INKLING2_DSPARK_CALIB` (−4.3%).
 
-**Backlog: route at C = 4608 (`TF_INKLING2_ROUTE_FIXED`, would-be `0092`, not in `patches/`).** A
+**Backlog: route at C = 4608 (`TF_INKLING2_ROUTE_FIXED`, would-be `0102`, not in `patches/`).** A
 `tf_ink2_route_c4608` with the column loop's trip count fixed (4608 columns, 144 a lane) so it unrolls; each lane's
 columns, order and multiply-add are unchanged. Gate on GB10 (the engine's glue nvcc flags): byte-equal to
 `tf_ink2_route` (scores, picks, weights) at rows 1–28 for both input scales, but at most ~1.5 µs a call faster, hot

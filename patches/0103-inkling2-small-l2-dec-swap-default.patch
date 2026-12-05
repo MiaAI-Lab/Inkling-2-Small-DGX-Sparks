@@ -1,7 +1,7 @@
 From d7b8e87fe0a7659689f57fd2ef132b56199815b4 Mon Sep 17 00:00:00 2001
 From: volfco <433045+volfco@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 22:07:19 -0800
-Subject: [PATCH] 0093: inkling2-small TF_INKLING2_L2_STAGE, L2_PREFETCH and
+Subject: [PATCH] 0103: inkling2-small TF_INKLING2_L2_STAGE, L2_PREFETCH and
  EXL3_DEC_SWAP on by default, logged at start
 
 Env-only A/B on two DGX Sparks (GB10), TP=2, DRAFTS=1, the DERISKED checkpoint, greedy prose (thinking off), 512
