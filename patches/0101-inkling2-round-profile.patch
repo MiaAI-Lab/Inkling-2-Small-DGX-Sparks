@@ -1,7 +1,7 @@
 From 00bb64f184187641b445af446c5262ae3b756b65 Mon Sep 17 00:00:00 2001
 From: volfco <433045+volfco@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 16:02:37 -0800
-Subject: [PATCH] 0091 inkling2: TF_INKLING2_ROUND_PROFILE per-round timing at
+Subject: [PATCH] 0101 inkling2: TF_INKLING2_ROUND_PROFILE per-round timing at
  /metrics
 
 Default off. With TF_INKLING2_ROUND_PROFILE=1, /metrics carries cumulative engine round timing:
@@ -9,7 +9,7 @@ engine_rounds_total, engine_step_seconds_sum, engine_verify_calls_total, engine_
 engine_draft_calls_total and engine_draft_seconds_sum. Deltas between two scrapes give ms a round in the round
 loop, in the verify forward and in the drafter, for A/B-ing decode changes. Timing uses the engine's own host clock
 (the one the cost model reads). Off: one cached branch per call site, no clock read. On: a clock read and a few
-atomic adds per round. The environment.zig hunk uses 0090's line as context, so apply it after 0090.
+atomic adds per round. The environment.zig hunk uses 0100's line as context, so apply it after 0100.
 
 ---
  zig/src/core/lanes/engine.zig        | 14 ++++++++++

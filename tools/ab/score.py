@@ -3,7 +3,7 @@
 
     python3 -I tools/ab/score.py work/ab/out          # ARMS_FILE=... if run.sh used another arms file
 
-Decode arms: x1 decode tok/s (median of 5) and, from the /metrics deltas around the x1 cell (0091's counters),
+Decode arms: x1 decode tok/s (median of 5) and, from the /metrics deltas around the x1 cell (0101's counters),
 ms a round in the round loop / in verify / in the drafter, tokens a round and the drafter's acceptance; x2/x4 aggregate
 tok/s. Prefill arms: 8K and 32K cold prefill tok/s (median of 3) and prefill_busy seconds.
 "noise" is the spread between the group's controls (max - min over their mean). A test arm's delta counts only past

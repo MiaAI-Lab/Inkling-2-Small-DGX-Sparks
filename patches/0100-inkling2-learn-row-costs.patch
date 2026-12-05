@@ -1,7 +1,7 @@
 From a7776d075541c75cb0d093fda9f25c301e45d1e7 Mon Sep 17 00:00:00 2001
 From: volfco <433045+volfco@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 16:02:37 -0800
-Subject: [PATCH] 0090 inkling2: TF_INKLING2_LEARN_ROW_COSTS flag wiring
+Subject: [PATCH] 0100 inkling2: TF_INKLING2_LEARN_ROW_COSTS flag wiring
 
 Default off. With TF_INKLING2_LEARN_ROW_COSTS=1 the depth rule prices a shared round's rows from the rounds the
 server has actually run (the core lanes engine's per-width row-cost fit, `learn_row_costs`), seeded from

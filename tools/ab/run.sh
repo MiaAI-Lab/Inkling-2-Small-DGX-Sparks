@@ -9,7 +9,7 @@
 # in the arms file (decode, prefill, confirm, ...) or all; every group but prefill runs the decode cells.
 # ARMS="ctl1 l2stage ctl2" runs just those arms (in that order). OUT (default work/ab/out) is where results go.
 # Every arm restarts both ranks (~5 min boot) with PREPARE=0 (never builds or rebuilds an image) and its flags plus
-# TF_INKLING2_ROUND_PROFILE=1 (patch 0091's /metrics counters), then: one warmup request, the group's bench cells with
+# TF_INKLING2_ROUND_PROFILE=1 (patch 0101's /metrics counters), then: one warmup request, the group's bench cells with
 # /metrics snapshots around each, exact.py (informational). The .env config with no extra flags ("production") is
 # restarted at the end, also on failure or interrupt. Score with: python3 -I tools/ab/score.py work/ab/out
 #

@@ -16,7 +16,7 @@ Memcpy/memset time is listed separately when the export has those tables.
 
 Families are matched by name prefix/substring (first match wins); anything unmatched lands in "other" and shows in the
 --top table by its own name, so a new kernel is never hidden. Groups follow the kernel names the inkling2 family loads
-(zig/src/families/inkling2/*.zig, zig/src/cuda/roce.zig) at TensorFold 29b5f93 + patches 0001-0091.
+(zig/src/families/inkling2/*.zig, zig/src/cuda/roce.zig) at TensorFold 29b5f93 + patches 0001-0089 + 0100-0101.
 Exit codes: 0 ok; 1 the export is unusable (missing tables, no kernel rows); 2 usage error.
 """
 import argparse
