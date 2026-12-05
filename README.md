@@ -162,6 +162,27 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
+| `CPUSET` | empty | CPUs every rank's container may run on (`docker --cpuset-cpus`). `15-19` are the Cortex-X925s of a GB10's 16 MB L3 cluster; see [Measuring changes](#measuring-changes). Empty: the host's whole set |
+| `PROFILE_CAPS` | `0` | `1` adds `CAP_SYS_ADMIN` to every rank's container, which nsys needs for a CUDA trace (GB10's driver restricts GPU profiling to admins). Profiling runs only |
+
+## Measuring changes
+
+Tools for A/B-ing engine flags and patches on a running pair. Run them on `spark1` from the recipe root; output under `work/` stays out of git. The Python tools are stdlib only. `bench.py` takes the port from `PORT` or `.env`, the bearer token from `API_KEY`, and the model from `MODEL` or else the first id at `/v1/models`. The `tools/ab` scripts read `PORT` and `TENSORFOLD_API_KEY` from `.env` and pass them on.
+
+- **`tools/bench.py`**: one streaming benchmark with JSON output. It measures prefill TTFT and tok/s, x1 decode, concurrent decode (`--streams`) and a needle check. `--compare A.json B.json` diffs two runs metric by metric. `--decode-prompt prose|code|count` picks the decode text. Draft yield depends heavily on it (counting drafts far deeper than prose), so A/B anything that touches the verify forward on all three.
+  ```bash
+  python3 -I tools/bench.py --suite decode,multi --streams 2,4 --reps 3 --out work/base.json --label base
+  python3 -I tools/bench.py --compare work/base.json work/new.json
+  ```
+- **Round profile (patch `0101`, `TF_INKLING2_ROUND_PROFILE=1`, default off)**: `/metrics` gains `engine_rounds_total`, `engine_step_seconds_sum`, `engine_verify_calls_total`, `engine_verify_seconds_sum`, `engine_draft_calls_total` and `engine_draft_seconds_sum`. The difference between two scrapes, divided by the rounds, gives ms a round in the round loop, in the verify forward and in the drafter. When on, it costs a clock read and a few atomic adds a round.
+- **Learned row costs (patch `0100`, `TF_INKLING2_LEARN_ROW_COSTS=1`, default off)**: the depth rule learns a shared round's per-row cost from the rounds it serves, seeded from `TF_INKLING2_SHARED_COSTS`. With the shipped tables on two GB10s it changed nothing past noise. It is meant for refits after a hardware or configuration change.
+- **A/B harness (`tools/ab/`, TP=2)**: `run.sh <group>` restarts both ranks once for each arm of [`tools/ab/arms.txt`](tools/ab/arms.txt) (or `ARMS_FILE`). Arms are environment-only: flags already compiled into the running image, with `PREPARE=0`. Each arm runs `bench.py` cells with `/metrics` snapshots around them; at the end, and on failure, `run.sh` restores the `.env` config. It waits for the server to be idle first, then keeps it out of service for the whole run (about 10 minutes an arm). `score.py` compares each arm with its group's bracketing controls. It also reports a same-trajectory x1 figure over the reps whose token sha a control also produced, because greedy x1 with drafts is not restart-deterministic.
+  ```bash
+  mkdir -p work/ab/out && setsid nohup bash tools/ab/run.sh decode > work/ab/out/run-decode.log 2>&1 < /dev/null &
+  python3 -I tools/ab/score.py work/ab/out
+  ```
+- **GPU profile (`tools/ab/profile/capture.sh`, TP=2)**: wraps the running image in `nsys launch` as a one-layer image tagged `:nsys-<patches hash>` and ships it to the worker. It captures an x1 decode, an x4 decode and a 32K prefill on both ranks, then restores the `.env` config. It writes `work/ab/profile/REPORT.md` with [`tools/nsys_kernels.py`](tools/nsys_kernels.py), which turns an `nsys export --type sqlite` into per-kernel-family and per-kernel tables (per round with `--rounds`). It restarts with `PROFILE_CAPS=1`. Tracing inflates kernel times, so read the shares, not the ms.
+- **Core pinning (`CPUSET`, [`scripts/cores.sh`](scripts/cores.sh))**: `CPUSET=15-19` keeps the engine's host threads on the fast, wide-L3 X925 cores. `sudo ./scripts/cores.sh apply` (`check` to look first, `install` for a boot-time unit) moves the IRQs it can off those cores and sets the `performance` governor. NVMe queue IRQs are kernel-managed and need `isolcpus=managed_irq,15-19` on the kernel command line. On two Sparks that already had both, pinning changed nothing past noise, so it is opt-in.
 
 ## Troubleshooting
 
