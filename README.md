@@ -162,9 +162,11 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
+| `TF_INKLING2_RANK_CACHE` | *(unset)* | Opt-in local directory for pre-sliced per-rank ModelOpt weight cache (`inkling2_r<rank>_w<world>.rankcache`, patch `0090`); cuts TP=4 NFS reload time on 4× DGX Spark from >35 min to ~84 s |
 
 ## Troubleshooting
 
+- **Slow TP=4 ModelOpt NVFP4/MXFP8 cold loads over NFS (>35 min):** Set `TF_INKLING2_RANK_CACHE=/path/to/local/nvme/cache` (patch `0090`, opt-in, disabled when unset) and mount a per-node local NVMe directory into each worker container. First load builds an atomic per-rank cache keyed by `config.json` SHA-256 + rank/world/shape with per-layer `fdatasync` + `POSIX_FADV_DONTNEED` page eviction; subsequent warm restarts load sequentially from local NVMe (~84 s measured on 4× DGX Spark TP=4). For initial NFS reads, raising NFS server threads (`64` `nfsd`) and client/server `read_ahead_kb=4096` helps throughput; on switchless TP=4 ring topologies, `TF_INKLING2_ORDERED_EXCHANGE=0` can also be set if ordered prompt-partial exchange stalls or degrades prefill.
 - **Prompt cache stops resuming after an image enters a chat (`resumed at 0, kept 0` with frozen counters):** Fixed in patch `0089` (`inkling2/lanes.zig` previously disabled resume and keep whenever `s.images.len > 0`; `cache_images.zig` already keys kept states by each image's exact `(at, tokens, gh, gw, hash)`, so image-bearing conversations now resume and keep safely and skip re-encoding already-cached images). Patch `0088` also logs any unexpected lookup errors in `lane_stream.kept()`.
 
 ## Credits
