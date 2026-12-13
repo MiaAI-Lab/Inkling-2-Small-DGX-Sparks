@@ -1,0 +1,114 @@
+From d7b8e87fe0a7659689f57fd2ef132b56199815b4 Mon Sep 17 00:00:00 2001
+From: volfco <433045+volfco@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:07:19 -0800
+Subject: [PATCH] 0103: inkling2-small TF_INKLING2_L2_STAGE, L2_PREFETCH and
+ EXL3_DEC_SWAP on by default, logged at start
+
+Env-only A/B on two DGX Sparks (GB10), TP=2, DRAFTS=1, the DERISKED checkpoint, greedy prose (thinking off), 512
+tokens. Image: 0001-0089 plus two local patches (row-cost learning, off; a round-time counter at /metrics, on in every
+arm). Every arm a restart, each group bracketed by controls. x1 is scored only on reps whose token sha a control
+produced at the same rep (greedy x1 is not restart-deterministic here; the controls agree to <= 0.25% there):
+- L2_STAGE +1.11% (4 reps) / +1.27% (4 reps, a replicate against fresh controls).
+- EXL3_DEC_SWAP +0.92% (5) / +0.88% (4).
+- Both +2.17% (3 reps: +2.18, +2.24, +2.16); whole-arm x1 median +1.4%; x4 +3.4%; x2+x4 verify ms a round -2.7%.
+- L2_PREFETCH alone +0.40% (4); stacked on L2_STAGE +1.51% on 2 reps, that arm's whole-arm x1 -0.5%.
+All three together were not run. Same bits are not established: all three claim them (L2 hints, CTA order), but at
+two reps where all four controls agreed, the flagged arms left the control sha in 6 of 14 slots (bits or timing,
+unknown). Multi-stream reps spread ~5%. Unbuilt: no zig/nvcc toolchain was at hand.
+
+Phase 12 (scripts/config.sh) measured staging at DRAFTS=1 as a 2-3% loss on code and count prompts, before the
+0051+ decode work; re-check those prompts at DRAFTS=1. TP=4 is unmeasured, so scripts/config.sh keeps all three off
+there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/kernels/cuda/inkling2/ops.cu      | 2 +-
+ zig/src/families/inkling2/experts.zig | 3 ++-
+ zig/src/families/inkling2/forward.zig | 8 ++++----
+ zig/src/platform/environment.zig      | 6 +++---
+ 4 files changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae7463..d8be962 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1100,7 +1100,7 @@ extern "C" __global__ void tf_ink2_join_cols_bf16(const uint4* __restrict__ x, u
+     }
+ }
+ 
+-// TF_INKLING2_L2_PREFETCH (default 0): `bytes` of a static weight at `p` into L2, from the side stream while the main
++// TF_INKLING2_L2_PREFETCH (default 1): `bytes` of a static weight at `p` into L2, from the side stream while the main
+ // stream's grids wait on attention and the exchanges (the next layer's q projection, ops.zig l2Prefetch). Bulk L2
+ // prefetches of 16 KiB a thread from sm_90 (cp.async.bulk.prefetch.L2, the copy engine's; no registers, no shared
+ // memory), line prefetches below. Hints only: nothing is written, so the bits of every kernel stay as they are.
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 23ab2a4..0d2e08a 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -45,7 +45,8 @@ const Fast = struct {
+     combine_nd: ?cuda.Function = null, // TF_INKLING2_EXL3_NO_SLOT_ROWS: tf_exl3_down_combine_nd (no dead slot-row stores)
+ 
+     fn resolve(m: cuda.Module) !Fast {
+-        const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
++        const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", true);
++        std.log.info("inkling2: TF_INKLING2_EXL3_DEC_SWAP={d}: {s}", .{ @intFromBool(swap), if (swap) "grouped decode experts take tf_exl3_grouped_dec_1t, the column block on x (the same bits)" else "grouped decode experts take tf_exl3_grouped_dec_1, the item on x" });
+         return .{
+             .dec = try m.function(if (swap) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
+             .dec_si = try m.function(if (swap) "tf_exl3_grouped_dec_1t_si" else "tf_exl3_grouped_dec_1_si"),
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f1..5d3af9a 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -206,9 +206,9 @@ pub const Modules = struct {
+ ///   griddepcontrol.wait then launch_dependents (common/pdl.cuh), so it starts beside the grid before and reads and
+ ///   writes exactly as a plain launch: the same bits. The RoCE gathers, copies, cuBLASLt and every other kernel stay
+ ///   plain launches.
+-/// - TF_INKLING2_L2_PREFETCH (default 0): decode calls prefetch the next layer's 8-bit q codes into L2 from the side
++/// - TF_INKLING2_L2_PREFETCH (default 1): decode calls prefetch the next layer's 8-bit q codes into L2 from the side
+ ///   stream after each layer's experts (beside the experts' exchange, the conv and the next mix), at most half the L2.
+-/// - TF_INKLING2_L2_STAGE (default 0): decode calls stage each layer's 8-bit o (beside prep and attention) and its
++/// - TF_INKLING2_L2_STAGE (default 1): decode calls stage each layer's 8-bit o (beside prep and attention) and its
+ ///   router (beside the exchange, conv and mlp mix) into L2 from the side stream: hints only, the same bits.
+ pub const Launches = struct {
+     pdl: bool = false,
+@@ -230,11 +230,11 @@ pub const Launches = struct {
+         }.f;
+         const sm90 = attr(d, dev, .compute_capability_major) >= 9;
+         const l2 = attr(d, dev, .l2_cache_size);
+-        const pf = sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH", false);
++        const pf = sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH", true);
+         return .{
+             .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
+             .l2_prefetch = if (pf) l2 / 2 else 0,
+-            .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false),
++            .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", true),
+             .l2 = l2,
+             .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
+         };
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index cad7d05..d2c22ce 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -227,7 +227,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+@@ -252,8 +252,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
+-    .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+-    .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+-- 
+2.56.1
+
