@@ -157,6 +157,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `DERISKED` | `0` | Cyber lane switch. `0`: [`Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw); `1`: [`Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw) |
 | `AUTO_DOWNLOAD` | `1` | Auto-download `HF_REPO` into `MODEL_DIR` if missing or incomplete (`0` disables) |
 | `HF_REPO` | Derived from `DERISKED` | Hugging Face repo ID for auto-download |
+| `TF_LOAD_PREFETCH` | `0` | Read the next layer into the page cache while loading the current layer. Set 1–16 reader threads per rank to opt in. Start with a low count on shared storage. |
 | `MODEL_DIR` | `$HOME/models/hf/Inkling-2-Small-EXL3-2.55bpw-g28` | Local checkpoint path on `spark1` (`DERISKED=1`: `$HOME/models/hf/Inkling-2-Small-Derisked-EXL3-2.55bpw-s28`) |
 | `TP` | `2` | Tensor-parallel ranks: `2` (spark1 + spark2) or `4` (spark1..spark4, `TP=4 ./start.sh`) |
 | `WORKER1`..`WORKER3` | `spark2`, `spark3`, `spark4` | Worker SSH hosts |
@@ -165,6 +166,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `PARALLEL` | `4` | Concurrent streams sharing the paged global KV pool |
 | `KV_DTYPE` | `int4` | KV cache format: `int4`, `fp8`, or `bf16` |
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
+| `TF_INKLING2_DSPARK_HOLD_PRICE` | `0` | Set `1` to subtract the measured cost of the actual DSpark hold batch when learning shared overhead. Filler lanes contribute no hold cost. |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `VISION_MAX_IMAGES` | *(engine default: `4`)* | Max images / PDF pages per request (`--vision-max-images`; raise if a client hits `400 a request may hold at most 4 images`) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |

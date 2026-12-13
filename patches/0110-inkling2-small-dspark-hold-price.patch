@@ -1,0 +1,234 @@
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 38b57f855..d2e309eb3 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -80,8 +80,12 @@ pub const DraftRequest = struct {
+
+ pub const Committed = struct { ptr: *anyopaque, call: *const fn (*anyopaque) void };
+ pub const RoundObserver = struct { ptr: *anyopaque, done: *const fn (*anyopaque, []const []const u32) void };
++/// Actual batched hold executed by the backend during the last `draft` call (skipping d==0 and filler lanes).
++pub const HoldReport = struct { streams: u32 = 0, depth: u32 = 0 };
+
+ pub const Backend = struct {
++    /// Actual non-filler hold shape for fixed blocks. Null keeps the existing step price.
++    last_hold: ?*const fn (ptr: *anyopaque) HoldReport = null,
+     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+     round_observer: ?RoundObserver = null,
+     first_before_draft: bool = false,
+@@ -208,6 +212,10 @@ pub const Backend = struct {
+         if (b.proposals()) return error.ProposalWorkspaceRequired;
+         return b.vtable.draft(b.ptr, requests);
+     }
++    pub fn lastHold(b: Backend) ?HoldReport {
++        const f = b.last_hold orelse return null;
++        return f(b.ptr);
++    }
+     /// Opt-in routing borrows round storage; the legacy callback receives the original requests unchanged.
+     pub fn draftIn(b: Backend, arena: std.mem.Allocator, requests: []const DraftRequest) !void {
+         if (!b.proposals()) return b.draft(requests);
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 8a945cf71..ece41e8be 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -510,6 +510,14 @@ pub const Rule = struct {
+         return r.k.shared_step_ms orelse r.mtp_step_ms;
+     }
+
++    /// A measured block hold already pays the head for all its streams. Account for it once,
++    /// including when all the requested drafts were fillers and no hold ran.
++    pub fn heldMs(r: *const Rule, streams: usize, deepest: u32) ?f64 {
++        if (!r.k.fixed_draft_block or r.k.hold_costs.len == 0) return null;
++        if (streams == 0 or deepest == 0) return 0;
++        return holdMs(r.k.hold_costs, streams, deepest);
++    }
++
+     /// The modeled time of a shared round's head steps for the depths it drafted.
+     pub fn headMs(r: *const Rule, depths: []const i64) f64 {
+         return r.headCost(depths, r.batched_heads);
+diff --git a/zig/src/core/lanes/depth_test.zig b/zig/src/core/lanes/depth_test.zig
+index c0fc5c4cc..fe2be65d6 100644
+--- a/zig/src/core/lanes/depth_test.zig
++++ b/zig/src/core/lanes/depth_test.zig
+@@ -196,3 +196,38 @@ test "fixed_draft_block prices full block head cost in lone roundCost" {
+     try rule.observeCost(1, 29.0, false, null);
+     try std.testing.expectApproxEqAbs(@as(f64, 37.0), (try rule.roundCost(7, null)).?, 1e-9);
+ }
++
++test "fixed block hold price is removed once before learning shared overhead" {
++    const gpa = std.testing.allocator;
++    var shared: Table = .{};
++    defer shared.deinit(gpa);
++    try shared.put(gpa, 4, 30.0);
++    var rule: Rule = .{
++        .gpa = gpa,
++        .prior = &.{0.8},
++        .most_drafts = 7,
++        .family_costs = &shared,
++        .shared_costs = &shared,
++        .mtp_step_ms = 1.0,
++        .plain_guard = true,
++        .node_probabilities = false,
++        .batch_rows = 32,
++    };
++    defer rule.deinit();
++    const prices = [_]HoldCost{
++        .{ .streams = 1, .depth = 7, .ms = 3 },
++        .{ .streams = 4, .depth = 7, .ms = 8 },
++    };
++    rule.k.hold_costs = &prices;
++    try std.testing.expect(rule.heldMs(4, 2) == null);
++    rule.k.fixed_draft_block = true;
++    try std.testing.expectEqual(@as(f64, 0), rule.heldMs(0, 0).?);
++    try std.testing.expectEqual(@as(f64, 3), rule.heldMs(1, 1).?);
++    const hold = rule.heldMs(4, 2).?;
++    try std.testing.expectEqual(@as(f64, 8), hold);
++    try rule.observeOverhead(4, 4, 40, false, hold);
++    try std.testing.expectEqual(@as(f64, 2), rule.fixedMs(4, false));
++    try std.testing.expectEqual(@as(f64, 10), rule.overheadMs(4, false));
++    rule.k.hold_costs = &.{};
++    try std.testing.expect(rule.heldMs(4, 2) == null);
++}
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index b3b1bf8a6..5abcd31c9 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -72,7 +72,7 @@ pub const Drafted = struct {
+     };
+     pub fn backend(x: *Drafted) be.Backend {
+         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
+-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows) };
++        return .{ .last_hold = if (x.drafter.price_actual_hold) lastHold else null, .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows) };
+     }
+
+     const cancellable: [4]be.Backend.VTable = blk: {
+@@ -298,6 +298,13 @@ pub const Drafted = struct {
+     }
+
+     /// One absorb for every request's kept rows, then one hold for every request that wants drafts and can draft.
++    fn lastHold(ptr: *anyopaque) be.HoldReport {
++        const holds = self(ptr).holds.items;
++        var deepest: u32 = 0;
++        for (holds) |item| deepest = @max(deepest, item.depth);
++        return .{ .streams = @intCast(holds.len), .depth = deepest };
++    }
++
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const x = self(ptr);
+         x.absorbs.clearRetainingCapacity();
+@@ -451,6 +458,9 @@ test "draft_round fuses absorb and hold" {
+     try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
+     try x.backend().draft(&.{.{ .stream = &s, .follow = &.{}, .first = .{ .value = 50 }, .rows = null, .start = 4, .position = 5, .depth = 2 }});
+     try std.testing.expectEqual(@as(u32, 1), mock.rounds);
++    try std.testing.expect(x.backend().lastHold() == null);
++    x.drafter.price_actual_hold = true;
++    try std.testing.expectEqual(be.HoldReport{ .streams = 1, .depth = 2 }, x.backend().lastHold().?);
+     try std.testing.expectEqual(@as(u32, 1), mock.absorbs);
+     try std.testing.expectEqual(@as(u32, 0), mock.holds);
+ }
+diff --git a/zig/src/core/lanes/drafter.zig b/zig/src/core/lanes/drafter.zig
+index 063ad873e..3bc3b9d00 100644
+--- a/zig/src/core/lanes/drafter.zig
++++ b/zig/src/core/lanes/drafter.zig
+@@ -47,6 +47,7 @@ pub const Absorb = struct {
+ pub const Hold = struct { stream: *Stream, pending: u32, position: u64, depth: u32, plan: ?*const @import("proposal_head.zig").Plan = null, lanes: ?*const Shape = null, tokens: []const u32 = &.{}, sampling: ?@import("sampling.zig").Sampling = null };
+
+ pub const Drafter = struct {
++    price_actual_hold: bool = false,
+     kind: []const u8 = "draft model", // descriptive only; the loader identifies the implementation it attached
+     proposal_head: ?*const @import("proposal_head.zig").Service = null,
+     ptr: *anyopaque,
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 67c954269..97abbda62 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -75,6 +75,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+     const ids = try a.alloc(ev.Value, heads.items.len);
+     for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
+     try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
++    var held_ms: ?f64 = null;
+     if (heads.items.len > 0 and e.cfg.draft_streams) {
+         // every stream's head in one batch (the backend drafts a depth for all of them at once)
+         const requests = try a.alloc(be.DraftRequest, heads.items.len);
+@@ -83,6 +84,9 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+             r.* = .{ .stream = s, .follow = outcomes[i].follow, .rows = outcomes[i].path, .start = plans[i].position, .position = s.cache_len + 1, .depth = @intCast(d) };
+         }
+         try ask(e, requests);
++        if (e.rule.k.fixed_draft_block and e.rule.k.hold_costs.len > 0) {
++            if (e.backend.lastHold()) |hold| held_ms = e.rule.heldMs(hold.streams, hold.depth);
++        }
+     } else {
+         for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
+     }
+@@ -99,14 +103,14 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+         const ms = e.clock.elapsedMs(.overhead) - e.cfg.draft_step_ms * @as(f64, @floatFromInt(steps));
+         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
+         // the log covers both grant paths; only the plain guard's price observes them
+-        const head_ms = e.rule.pricedHeadMs(budgets);
++        const head_ms = held_ms orelse e.rule.pricedHeadMs(budgets);
+         if (try price_log.enabled(e)) try price_log.round(e, plans, windows, .{ .trial = calibration, .sampled = sampled, .ms = ms, .head_ms = head_ms, .heads = heads.items, .depths = budgets });
+         if (independent) {
+             var plain = total == plans.len;
+             for (budgets) |d| plain = plain and d == 0;
+             try e.rule.observeSharedPrice(@intCast(plans.len), total, ms, sampled, head_ms, plain, calibration);
+         }
+-        try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, e.rule.headMs(budgets));
++        try e.rule.observeOverhead(@intCast(plans.len), total, ms, sampled, held_ms orelse e.rule.headMs(budgets));
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+ }
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 0b1538f31..e2d430cdc 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -399,6 +399,7 @@ pub const Drafter = struct {
+     enc_gengine: cuda.graph_cache.CudaEngine = undefined,
+     enc_graphs: cuda.graph_cache.Cache(EncKey) = undefined,
+     walk_sample_meta: u64 = 0,
++    price_actual_hold: bool = false,
+     coupled_sample: bool = true,
+
+     fn alloc(x: *Drafter, bytes: usize) !u64 {
+@@ -580,6 +581,7 @@ pub const Drafter = struct {
+         x.walk_graphs = .init(gpa, x.walk_gengine.engine(), .{});
+         x.walk_graphs.name = "dspark walk";
+         x.enc_graph_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_ENCODE_GRAPH", true);
++        x.price_actual_hold = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_HOLD_PRICE", false);
+         x.coupled_sample = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_COUPLED_SAMPLE", true);
+         x.enc_gengine = .{ .d = e.d };
+         x.enc_graphs = .init(gpa, x.enc_gengine.engine(), .{});
+@@ -994,8 +996,8 @@ pub const Drafter = struct {
+     }
+
+     pub fn drafter(x: *Drafter) dr.Drafter {
+-        if (x.grant) return .{ .kind = "DSpark", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
+-        return .{ .kind = "DSpark", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
++        if (x.grant) return .{ .kind = "DSpark", .price_actual_hold = x.price_actual_hold, .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
++        return .{ .kind = "DSpark", .price_actual_hold = x.price_actual_hold, .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+     }
+
+     fn self(ptr: *anyopaque) *Drafter {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ff895fb55..10ea7a1b3 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -204,6 +204,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_DSPARK_HOLD_PRICE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (default 0; subtract the measured cost of the executed DSpark hold from shared overhead)" },
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..f6de4cf1c 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -39,6 +39,8 @@ const valid = [_]Case{
+     .{ .name = "TF_QWEN_KV_HOST_GIB", .raw = "8", .n = 8 },
+     .{ .name = "TF_CACHE_EVICT", .raw = "main", .n = 0 },
+     .{ .name = "TF_CACHE_EVICT", .raw = "decayed_resume", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_HOLD_PRICE", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_DSPARK_HOLD_PRICE", .raw = "1", .n = 1 },
+     .{ .name = "TF_FLASHNEXT_BATCH_DRAWS", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_BATCH_DRAWS", .raw = "1", .n = 1 },
+     .{ .name = "TENSORFOLD_KOLIBRI_GRAPHS", .raw = "0", .n = 0 },

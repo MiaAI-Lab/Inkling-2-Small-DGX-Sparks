@@ -1,0 +1,155 @@
+diff --git a/zig/src/families/inkling2/admit_test.zig b/zig/src/families/inkling2/admit_test.zig
+index 96c8a27cb..939ddd7f3 100644
+--- a/zig/src/families/inkling2/admit_test.zig
++++ b/zig/src/families/inkling2/admit_test.zig
+@@ -23,14 +23,15 @@ const Fake = struct {
+     }
+ };
+
+-test "inkling2 admission: GB10 at two ranks only, read from the device before any module load" {
++test "inkling2 admission: GB10 at two or four ranks, read from the device before any module load" {
+     var driver: cuda.Driver = undefined;
+     driver.api.cuDeviceGetAttribute = Fake.attribute;
+     driver.api.cuModuleLoadData = Fake.load;
+     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+     Fake.sm = 121;
+     try admit.check(&ctx, 2);
+-    for ([_]usize{ 1, 3, 4 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
++    try admit.check(&ctx, 4);
++    for ([_]usize{ 1, 3, 5 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
+     for ([_]u32{ 80, 90, 100, 120, 122 }) |sm| {
+         Fake.sm = sm;
+         try t.expectError(error.Inkling2RequiresSm121, admit.check(&ctx, 2));
+diff --git a/zig/src/families/inkling2/forward_test.zig b/zig/src/families/inkling2/forward_test.zig
+index d7afa492a..f6dc1d7ec 100644
+--- a/zig/src/families/inkling2/forward_test.zig
++++ b/zig/src/families/inkling2/forward_test.zig
+@@ -42,7 +42,7 @@ test "forward: a call's scratch frees exactly what it made when any one of its a
+     var w: weights.Weights = .{ .gpa = gpa, .d = &d, .config = try cfg.parse(gpa, @embedFile("fixtures/config.json")), .share = undefined };
+     w.share = try shard.Share.of(&w.config, 201088, 0, 2);
+     var layer: weights.Layer = undefined;
+-    layer.experts = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = w.config.experts, .dims = w.config.hidden, .width = 1152, .codebook = .mul1 };
++    layer.experts = .{ .exl3 = .{ .layer = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = w.config.experts, .dims = w.config.hidden, .width = 1152, .codebook = .mul1 }, .bits = .{ .lo = 4, .hi = 4 } } };
+     w.layers = (&layer)[0..1];
+     const shape: fw.Shape = .{ .rows = 8, .context = 4096, .heads = 6, .kv = 1 };
+     Fake.reset(0);
+diff --git a/zig/src/families/inkling2/kernels_test.zig b/zig/src/families/inkling2/kernels_test.zig
+index d325c3a23..8b1197161 100644
+--- a/zig/src/families/inkling2/kernels_test.zig
++++ b/zig/src/families/inkling2/kernels_test.zig
+@@ -60,7 +60,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+             return .{ .d = drv, .handle = @ptrFromInt(i) };
+         }
+     };
+-    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .db = .off };
++    const kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = fun.of(&d, 1), .rel_table = fun.of(&d, 2), .attn = fun.of(&d, 3), .merge = fun.of(&d, 4), .attn_fold = fun.of(&d, 3), .pmod = .{ .d = &d, .handle = null }, .attn_prompt = fun.of(&d, 3), .prep8 = fun.of(&d, 1), .attn8 = fun.of(&d, 3), .attn_fold8 = fun.of(&d, 3), .attn_prompt8 = fun.of(&d, 3), .prep4 = fun.of(&d, 5), .attn4 = fun.of(&d, 6), .attn_fold4 = fun.of(&d, 6), .attn_prompt4 = fun.of(&d, 6), .attn_prompt4_fp8 = fun.of(&d, 6), .expand_kv4_fp8 = fun.of(&d, 6), .attn_prompt4_fp8_preexp = fun.of(&d, 6), .attn_sl_prompt4 = fun.of(&d, 6), .merge4 = fun.of(&d, 7), .prep_conv = .{ fun.of(&d, 1), fun.of(&d, 1), fun.of(&d, 5) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 3), fun.of(&d, 3), fun.of(&d, 6) }, .attn_db4r = fun.of(&d, 6), .db = .off };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 1, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 1, .last_pos = 1048575 };
+     const l = k.Layer.global(1048576);
+@@ -106,7 +106,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
+     try t.expectEqual([3]u32{ 32, 128, 128 }, Fake.blocks[4..7].*);
+     try k.attend(&kern, s, prompt, l, 64, 2048 * 24 * 64, 0, four, 0, 0, 0, 0, 0, 0, null);
+     try t.expectEqual([3]u32{ 96, 4, 64 }, Fake.grids[5]);
+-    try t.expectEqual(@as(u32, 98304), Fake.shared[5]);
++    try t.expectEqual(@as(u32, 51200), Fake.shared[5]);
+ }
+
+ test "inkling2 kernels: a stream's caches are 256 bytes a key head and token" {
+@@ -188,7 +188,7 @@ test "inkling2 kernels: decode attention takes the prefetching kernels by cache
+         }
+     };
+     const x = fun.of(&d, 1);
+-    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .db = .auto, .sms = 48 };
++    var kern: k.Kernels = .{ .mod = .{ .d = &d, .handle = null }, .prep = x, .rel_table = fun.of(&d, 2), .attn = x, .merge = fun.of(&d, 4), .attn_fold = x, .pmod = .{ .d = &d, .handle = null }, .attn_prompt = x, .prep8 = x, .attn8 = x, .attn_fold8 = x, .attn_prompt8 = x, .prep4 = x, .attn4 = x, .attn_fold4 = x, .attn_prompt4 = x, .attn_prompt4_fp8 = x, .expand_kv4_fp8 = x, .attn_prompt4_fp8_preexp = x, .attn_sl_prompt4 = x, .merge4 = fun.of(&d, 4), .prep_conv = .{ fun.of(&d, 5), fun.of(&d, 6), fun.of(&d, 7) }, .conv_prep = true, .attn_db = .{ fun.of(&d, 8), fun.of(&d, 3), fun.of(&d, 3) }, .attn_db4r = fun.of(&d, 3), .db = .auto, .sms = 48 };
+     const s: cuda.Stream = .{ .d = &d, .handle = null };
+     const r: k.Rows = .{ .rows = 2, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 2, .last_pos = 70000, .streams = 2 };
+     const l = k.Layer.global(131072);
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..3d63ddc3f 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -277,6 +277,84 @@ const valid = [_]Case{
+     .{ .name = "TF_DSV41_CALIB_REPS", .raw = "50", .n = 50 },
+     .{ .name = "TF_DSV41_CALIB_FILE", .raw = "tables/calib-zig.json", .n = 0 },
+     .{ .name = "TF_DSV41_CALIB_WARM", .raw = "0", .n = 0 },
++    .{ .name = "TF_ROCE_PIN", .raw = "1", .n = 1 },
++    .{ .name = "TF_ROCE_CPU", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ATTN_FP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DENSE_FP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_HEAD_FP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_FAST", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_ROWS", .raw = "2048", .n = 2048 },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_128", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PREFILL_TC", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_PROMPT_MXFP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_FP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_Q4", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_WALK_GRAPH", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_ENCODE_GRAPH", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_COUPLED_SAMPLE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_BATCH_SAMPLE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_SHARD_SAMPLE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_STRAY_CALLS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_IMPLICIT_CODE_TOOL", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_TP2", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_LINK_TRACE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_LINK_ENVELOPE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_VERIFY_TRACE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_LONE_COSTS", .raw = "1:32.0,2:40.0", .n = 0 },
++    .{ .name = "TF_INKLING2_SHARED_COSTS", .raw = "1:32.0,2:40.0", .n = 0 },
++    .{ .name = "TF_INKLING2_DSPARK_DEBUG", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_TAP48_PRENORM", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_TAP_SHIFT", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ORDERED_EXCHANGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_CLUSTER", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ROUTE_FUSED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ATTN_DB", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PDL", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_SHARED_IN", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_CHANCES", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_GRANT", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_TAIL_MERGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_CALIB", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_PRE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_REL_FUSED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_FA2_SLIDING", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT4_FP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MOE_HALF", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PLAIN_WAIT", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_SHARED_UNLATCH", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_SHARED_PROBE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_COPY_DRAFTS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DOWN_FUSE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PROMPT_NB", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_NO_SLOT_ROWS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_Q8_FIXED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_Q8_DENSE_X", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_ATTN_FIXED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_ATTN_TC", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_KAPPA_FIXED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_RESNORM_PARTS_C", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_CL_FIXED", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_PRE_C", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_PRE_V", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ROUTER_GEMM", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_PREFILL_MXFP8", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MOE_PIPE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_FREE_RIDE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_FREE_RIDE_KMIN", .raw = "4", .n = 4 },
++    .{ .name = "TF_INKLING2_FREE_RIDE_PCORE", .raw = "50", .n = 50 },
++    .{ .name = "TF_INKLING2_ROW_REDUCE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ROCE_AR_BF16", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_ROUTER_TILES2", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_Q8_MERGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_Q8_TC", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_Q8_TOP1", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .raw = "16384", .n = 16384 },
++    .{ .name = "TF_INKLING2_L2_STAGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_L2_PREFETCH", .raw = "1", .n = 1 },
+     .{ .name = "TF_DSV41_CALIB_RECHECK", .raw = "8", .n = 8 },
+     .{ .name = "TF_DSV41_CALIB_CYCLE", .raw = "0", .n = 0 },
+     .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },

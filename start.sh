@@ -160,6 +160,10 @@ fi
 tp4_check_worker_memory "$need_gib"
 
 ENV_ARGS=()
+if [[ -n "${TF_LOAD_PREFETCH:-}" ]]; then
+  [[ "$TF_LOAD_PREFETCH" =~ ^([0-9]|1[0-6])$ ]] || die "TF_LOAD_PREFETCH must be 0..16"
+  ENV_ARGS+=(-e "TF_LOAD_PREFETCH=$TF_LOAD_PREFETCH")
+fi
 while IFS='=' read -r name _; do
   [[ "$name" == TENSORFOLD_API_KEY || "$name" == TF_INKLING2_RANK || "$name" == TF_INKLING2_WORLD ]] && continue
   ENV_ARGS+=(-e "$name=${!name}")
