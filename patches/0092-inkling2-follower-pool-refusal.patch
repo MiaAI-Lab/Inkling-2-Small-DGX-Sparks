@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vincenzo Palazzo <vincenzopalazzodev@gmail.com>
+Date: Sat, 5 Dec 2026 13:45:00 +0100
+Subject: [PATCH] 0092: keep the Inkling follower up when the KV pool refuses a step
+
+ContextFull and PromptTooLong return before any collective. Rank 0 fails
+that request and keeps serving. The follower had already been sent the
+step, and any error leaving follow() called tp_watch.fail and exited the
+whole tensor-parallel group.
+
+---
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3daad7f..60ecd07 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -340,6 +340,16 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
+     };
+ }
+ 
++/// `ContextFull` and `PromptTooLong` return before any collective. Rank 0 fails that request and keeps serving.
++/// The follower has already been sent the step, so it stays in the loop instead of ending the group.
++fn poolRefused(err: anyerror) bool {
++    return err == error.ContextFull or err == error.PromptTooLong;
++}
++
++fn notePoolRefusal(e: *Engine, what: []const u8, err: anyerror) void {
++    std.log.warn("rank {d}: {s} {s}; rank 0 fails the request and this rank waits for the next step", .{ e.w.share.rank, what, @errorName(err) });
++}
++
+ /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
+ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+     cuda.tp_watch.sleep(e.io);
+@@ -358,7 +368,11 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                 @memset(ids, 0);
+                 @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
+                 if (h.seed != 0) try e.restoreState(h.seed);
+-                _ = try e.prefillChunk(ids, h.depth, step.ids.len);
++                _ = e.prefillChunk(ids, h.depth, step.ids.len) catch |err| blk: {
++                    if (!poolRefused(err)) return err;
++                    notePoolRefusal(e, "prefill", err);
++                    break :blk null;
++                };
+             },
+             .shared => {
+                 const k = h.depth;
+@@ -374,7 +388,10 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+                     at += n;
+                     row += n;
+                 }
+-                try e.verifyShared(parts[0..k], h.flags != 0);
++                e.verifyShared(parts[0..k], h.flags != 0) catch |err| {
++                    if (!poolRefused(err)) return err;
++                    notePoolRefusal(e, "verify", err);
++                };
+             },
+             .redraw => _ = try e.redrawFirst(h.a, 0, 0),
+             .images => {
+@@ -399,6 +416,13 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+     }
+ }
+ 
++test "Inkling 2 reply: a follower stays up when the KV pool or the context refuses a step" {
++    try std.testing.expect(poolRefused(error.ContextFull));
++    try std.testing.expect(poolRefused(error.PromptTooLong));
++    try std.testing.expect(!poolRefused(error.BadStep));
++    try std.testing.expect(!poolRefused(error.OutOfMemory));
++}
++
+ test "a step's header is 64 bytes and keeps its fields" {
+     const h: Header = .{ .kind = @backingInt(Kind.shared), .n = 3, .depth = 2, .flags = 1, .a = 7, .seed = 1 << 62, .temperature = 0.6, .top_p = 0.95, .top_k = 20 };
+     var back: Header = undefined;
