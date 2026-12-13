@@ -160,6 +160,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `MODEL_DIR` | `$HOME/models/hf/Inkling-2-Small-EXL3-2.55bpw-g28` | Local checkpoint path on `spark1` (`DERISKED=1`: `$HOME/models/hf/Inkling-2-Small-Derisked-EXL3-2.55bpw-s28`) |
 | `TP` | `2` | Tensor-parallel ranks: `2` (spark1 + spark2) or `4` (spark1..spark4, `TP=4 ./start.sh`) |
 | `WORKER1`..`WORKER3` | `spark2`, `spark3`, `spark4` | Worker SSH hosts |
+| `TF_INKLING2_LOAD_SPLIT` | `0` | Set `1` on TP=2 EXL3 to split expert-layer reads between ranks and exchange the peer cuts over NCCL. Both ranks must opt in. Dense tensors still load on both ranks. |
 | `WORKER_WEIGHTS` | `nfs` | `nfs` (mount from `spark1`) or `check` (local copy on each worker) |
 | `CONTEXT` | `524288` | Context window per stream (up to `1048576`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the paged global KV pool |
