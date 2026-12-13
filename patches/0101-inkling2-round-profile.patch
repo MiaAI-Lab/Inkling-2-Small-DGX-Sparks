@@ -1,0 +1,198 @@
+From 00bb64f184187641b445af446c5262ae3b756b65 Mon Sep 17 00:00:00 2001
+From: volfco <433045+volfco@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:02:37 -0800
+Subject: [PATCH] 0101 inkling2: TF_INKLING2_ROUND_PROFILE per-round timing at
+ /metrics
+
+Default off. With TF_INKLING2_ROUND_PROFILE=1, /metrics carries cumulative engine round timing:
+engine_rounds_total, engine_step_seconds_sum, engine_verify_calls_total, engine_verify_seconds_sum,
+engine_draft_calls_total and engine_draft_seconds_sum. Deltas between two scrapes give ms a round in the round
+loop, in the verify forward and in the drafter, for A/B-ing decode changes. Timing uses the engine's own host clock
+(the one the cost model reads). Off: one cached branch per call site, no clock read. On: a clock read and a few
+atomic adds per round. The environment.zig hunk uses 0100's line as context, so apply it after 0100.
+
+---
+ zig/src/core/lanes/engine.zig        | 14 ++++++++++
+ zig/src/core/lanes/lanes.zig         |  1 +
+ zig/src/core/lanes/round_profile.zig | 40 ++++++++++++++++++++++++++++
+ zig/src/core/lanes/shared_round.zig  |  4 +++
+ zig/src/platform/environment.zig     |  1 +
+ zig/src/server/metrics.zig           | 14 ++++++++++
+ 6 files changed, 74 insertions(+)
+ create mode 100644 zig/src/core/lanes/round_profile.zig
+
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index cdd10f4..252ec80 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -13,6 +13,7 @@ const plan_lanes = @import("plan_lanes.zig");
+ const fill = @import("fill.zig");
+ const trail = @import("trail.zig");
+ const lone_costs = @import("lone_costs.zig");
++const profile_mod = @import("round_profile.zig");
+ const open = @import("open.zig");
+ const handover = @import("handover.zig");
+ const trim = @import("trim.zig");
+@@ -117,8 +118,15 @@ pub const Engine = struct {
+     pub const discard = handover.discard;
+     pub const sweep = handover.sweep;
+ 
++    pub fn hostNs(e: *const Engine) i128 {
++        return if (e.clock.vtable.host_ns) |get| get(e.clock.ptr) else 0;
++    }
++
+     /// One round for every live stream (Python `_family_step`).
+     pub fn step(e: *Engine) !void {
++        const prof = profile_mod.enabled();
++        const prof_t0: i128 = if (prof) hostNs(e) else 0;
++        defer if (prof) profile_mod.step(hostNs(e) -| prof_t0);
+         _ = e.arena.reset(.retain_capacity);
+         const a = e.arena.allocator();
+         try trail.event(e, &.{ f("ev", str("step")), f("index", int(e.steps)) });
+@@ -213,7 +221,10 @@ pub const Engine = struct {
+         const windows = [_]be.Window{try win.build(e, plan, early)};
+         const rows = windows[0].rows();
+         var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1), .rows = if (s.logprobs != null) try a.alloc(LogRow, rows) else &.{} }};
++        const prof_v = profile_mod.enabled();
++        const vt: i128 = if (prof_v) hostNs(e) else 0;
+         try e.backend.verify(&windows, &out);
++        if (prof_v) profile_mod.verify(hostNs(e) -| vt);
+         const tokens = try win.tokens(e, windows[0], out[0]);
+         const parents = try win.rowParents(e, windows[0]);
+         const o = try e.conclude(s, plan, out[0].sampled, out[0].rows, tokens, parents, windows[0].positions);
+@@ -391,6 +402,9 @@ pub const Engine = struct {
+     } else struct {};
+ 
+     fn askDrafts(e: *Engine, original: []const be.DraftRequest) !void {
++        const prof = profile_mod.enabled();
++        const prof_t: i128 = if (prof) hostNs(e) else 0;
++        defer if (prof) profile_mod.draft(hostNs(e) -| prof_t);
+         const requests = try @import("root_copy.zig").prepare(e, original);
+         for (requests) |r| try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(r.stream.id)), f("depth", int(r.depth)), f("position", int(r.position)), f("follow", .{ .u32s = r.follow }), f("rows", if (r.rows) |x| .{ .u32s = x } else .null) });
+         // a lone stream's lanes: the head tree or chain + grafts with the most expected tokens a round time
+diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
+index 2828001..1a4461f 100644
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ 
+ pub const proposal_score = @import("proposal_score.zig");
++pub const round_profile = @import("round_profile.zig");
+ pub const proposal_head = @import("proposal_head.zig");
+ pub const table = @import("table.zig");
+ pub const allocate = @import("allocate.zig");
+diff --git a/zig/src/core/lanes/round_profile.zig b/zig/src/core/lanes/round_profile.zig
+new file mode 100644
+index 0000000..cc0c5a5
+--- /dev/null
++++ b/zig/src/core/lanes/round_profile.zig
+@@ -0,0 +1,40 @@
++//! Cumulative engine round timing, read at /metrics; off unless TF_INKLING2_ROUND_PROFILE=1.
++//! Cheap enough to leave the call sites in: a clock read and a few atomic adds per round.
++//! Not a profiler: no per-round detail, no reset, no allocation. Deltas between two scrapes are the
++//! interesting numbers. Timing comes from the engine's own host clock (the same one the cost model reads).
++const std = @import("std");
++
++var on_cache: ?bool = null;
++
++pub fn enabled() bool {
++    if (on_cache) |v| return v;
++    const v = blk: {
++        const s = std.c.getenv("TF_INKLING2_ROUND_PROFILE") orelse break :blk false;
++        const t = std.mem.span(s);
++        break :blk std.mem.eql(u8, t, "1") or std.mem.eql(u8, t, "on");
++    };
++    on_cache = v;
++    return v;
++}
++
++pub var steps = std.atomic.Value(u64).init(0);
++pub var step_ns = std.atomic.Value(u64).init(0);
++pub var verify_calls = std.atomic.Value(u64).init(0);
++pub var verify_ns = std.atomic.Value(u64).init(0);
++pub var draft_calls = std.atomic.Value(u64).init(0);
++pub var draft_ns = std.atomic.Value(u64).init(0);
++
++pub fn step(ns: i128) void {
++    _ = steps.fetchAdd(1, .monotonic);
++    _ = step_ns.fetchAdd(@intCast(@max(0, ns)), .monotonic);
++}
++
++pub fn verify(ns: i128) void {
++    _ = verify_calls.fetchAdd(1, .monotonic);
++    _ = verify_ns.fetchAdd(@intCast(@max(0, ns)), .monotonic);
++}
++
++pub fn draft(ns: i128) void {
++    _ = draft_calls.fetchAdd(1, .monotonic);
++    _ = draft_ns.fetchAdd(@intCast(@max(0, ns)), .monotonic);
++}
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 67c9542..68fa1a3 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -1,4 +1,5 @@
+ //! Shared verification and draft scheduling, with bounded all-plain calibration rounds.
++const profile_mod = @import("round_profile.zig");
+ const std = @import("std");
+ const Engine = @import("engine.zig").Engine;
+ const Stream = @import("stream.zig").Stream;
+@@ -47,7 +48,10 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+         o.* = .{ .sampled = try a.alloc(u32, w.rows()), .drafts = try a.alloc(u32, w.rows() - 1), .rows = if (p.stream.logprobs != null) try a.alloc(LogRow, w.rows()) else &.{} };
+         total += w.rows();
+     }
++    const prof_v = profile_mod.enabled();
++    const vt: i128 = if (prof_v) e.hostNs() else 0;
+     try e.backend.verify(windows, out);
++    if (prof_v) profile_mod.verify(e.hostNs() -| vt);
+     const outcomes = try a.alloc(Outcome, plans.len);
+     const paths = try a.alloc([]const u32, plans.len);
+     for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 9a2a632..d987b86 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -207,6 +207,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_LEARN_ROW_COSTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the depth rule learns each shared round's per-row cost from the rounds it serves and prices rows with it, seeded from TF_INKLING2_SHARED_COSTS; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_ROUND_PROFILE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: /metrics carries engine_rounds_total and engine_step/verify/draft seconds; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAP48_PRENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's tap 48 is the last layer's output before the final mix and norm; unset or blank is 0, the normed row)" },
+diff --git a/zig/src/server/metrics.zig b/zig/src/server/metrics.zig
+index 9955502..1bf633e 100644
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -237,6 +237,15 @@ pub const Metrics = struct {
+         if (snap.phases) try histogram(w, "request_queue_time_seconds", "Seconds a finished request waited before admission, under vLLM's name.", snap.queue);
+         try gauge(w, "client_disconnections_total", "counter", "Requests a client left before the reply left the server.", snap.disconnects);
+         if (status.preemptions) |p| try gauge(w, "preemptions_total", "counter", "Requests that had to give a lane up to a later one.", p);
++        const rp = @import("lanes").round_profile;
++        if (rp.enabled()) {
++            try gauge(w, "engine_rounds_total", "counter", "Engine rounds executed (lone and shared).", rp.steps.load(.monotonic));
++            try gaugef(w, "engine_step_seconds_sum", "Cumulative wall time inside the round loop, seconds.", @as(f64, @floatFromInt(rp.step_ns.load(.monotonic))) / 1e9);
++            try gauge(w, "engine_verify_calls_total", "counter", "Backend verify calls (one per lone or shared round).", rp.verify_calls.load(.monotonic));
++            try gaugef(w, "engine_verify_seconds_sum", "Cumulative wall time inside backend verify (the forward), seconds.", @as(f64, @floatFromInt(rp.verify_ns.load(.monotonic))) / 1e9);
++            try gauge(w, "engine_draft_calls_total", "counter", "Draft batches requested of the drafter.", rp.draft_calls.load(.monotonic));
++            try gaugef(w, "engine_draft_seconds_sum", "Cumulative wall time inside draft requests (DSpark walk, rank 0's share), seconds.", @as(f64, @floatFromInt(rp.draft_ns.load(.monotonic))) / 1e9);
++        }
+     }
+ };
+ 
+@@ -249,6 +258,11 @@ fn gauge(w: *std.Io.Writer, name: []const u8, kind: []const u8, help: []const u8
+     try w.print("{s}{s} {d}\n", .{ prefix, name, value });
+ }
+ 
++fn gaugef(w: *std.Io.Writer, name: []const u8, help: []const u8, value: f64) !void {
++    try family(w, name, "gauge", help);
++    try w.print("{s}{s} {d:.6}\n", .{ prefix, name, value });
++}
++
+ fn processGauges(w: *std.Io.Writer, sample: ?process.Snapshot) !void {
+     const p = sample orelse return;
+     try gauge(w, "process_footprint_bytes", "gauge", "Current OS physical footprint including Metal buffers (macOS).", p.physical_footprint_bytes);
+-- 
+2.56.1
+

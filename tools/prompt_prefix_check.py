@@ -13,6 +13,7 @@ Exit status 0 when every step is a prefix of the next and every result is named 
 """
 import argparse
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -27,8 +28,11 @@ CALLS = [("shell", {"command": "ls"}), ("read", {"path": "stats.py"}), ("edit", 
          ("read", {"path": "README.md"}), ("shell", {"command": "git diff"})]
 
 
-def post(url, path, body):
-    req = urllib.request.Request(url + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+def post(url, path, body, api_key=""):
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    req = urllib.request.Request(url + path, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
 
@@ -36,6 +40,8 @@ def post(url, path, body):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8888")
+    ap.add_argument("--api-key", default=os.environ.get("API_KEY", ""),
+                    help="bearer token (default: $API_KEY; needed when the server requires one)")
     ap.add_argument("--steps", type=int, default=6)
     args = ap.parse_args()
     messages = [{"role": "system", "content": "You are a coding agent."},
@@ -48,7 +54,7 @@ def main():
                          "tool_calls": [{"id": "call_0", "type": "function",
                                          "function": {"name": name, "arguments": json.dumps(arguments)}}]})
         messages.append({"role": "tool", "tool_call_id": "call_0", "content": "result %d" % step})
-        prompts.append(post(args.url, "/tokenize", {"messages": messages, "tools": TOOLS})["tokens"])
+        prompts.append(post(args.url, "/tokenize", {"messages": messages, "tools": TOOLS}, args.api_key)["tokens"])
     ok = True
     for i in range(len(prompts) - 1):
         a, b = prompts[i], prompts[i + 1]
@@ -56,7 +62,7 @@ def main():
         print("step %d (%d tokens) -> step %d (%d tokens): %s" % (
             i + 1, len(a), i + 2, len(b), "prefix" if diff is None else "DIFFERS at token %d" % diff))
         ok &= diff is None
-    text = post(args.url, "/detokenize", {"tokens": prompts[-1]}).get("prompt", "")
+    text = post(args.url, "/detokenize", {"tokens": prompts[-1]}, args.api_key).get("prompt", "")
     headers = re.findall(r"<\|message_tool\|>([^<]*)<", text)
     print("tool result headers: %s" % headers)
     print("calls they answer:   %s" % names)

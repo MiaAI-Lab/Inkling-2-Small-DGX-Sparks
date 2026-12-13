@@ -166,9 +166,15 @@ while IFS='=' read -r name _; do
 done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
+[[ -z "$CPUSET" || "$CPUSET" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "CPUSET is a docker cpu list (15-19, or empty to take the host's), not $CPUSET"
 RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --cap-add IPC_LOCK
           --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0)
+[[ -z "$CPUSET" ]] || RUN_ARGS+=(--cpuset-cpus "$CPUSET")   # every rank: the engine cores (config.sh's CPUSET)
 [[ ! -e /dev/infiniband ]] || RUN_ARGS+=(--device /dev/infiniband)
+# PROFILE_CAPS=1 (profiling runs only, e.g. tools/ab/profile/capture.sh): CAP_SYS_ADMIN for every rank, which nsys's
+# hardware CUDA trace needs while the driver restricts GPU profiling to admins (RmProfilingAdminOnly=1, the default;
+# without it CUPTI returns INSUFFICIENT_PRIVILEGES and the trace has no kernels). Leave it unset in production.
+[[ "${PROFILE_CAPS:-0}" != 1 ]] || RUN_ARGS+=(--cap-add SYS_ADMIN)
 
 RUN_LOG_DIR="$LOG_DIR/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 if (( ! DRY )); then
@@ -269,7 +275,8 @@ log "Cluster ready after ${LOADED_S}s"
 step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
 body="{\"model\": \"$SERVED\", \"max_tokens\": 256, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
-if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+SMOKE_H=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || SMOKE_H=(-H "Authorization: Bearer $TENSORFOLD_API_KEY")
+if smoke=$(curl -s --max-time 180 ${SMOKE_H[@]+"${SMOKE_H[@]}"} "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or m.get("reasoning") or m.get("reasoning_content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else
