@@ -1,0 +1,626 @@
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 185843c..8108e33 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -1,6 +1,7 @@
+ //! One TP rank's Inkling 2 weights from an EXL3 pack, a ModelOpt NVFP4/MXFP8 checkpoint, or BF16 dense weights with
+ //! EXL3 mcg routed experts (0xSero/Inkling-2-Small-EXL3-4bpw).
+ const std = @import("std");
++const builtin = @import("builtin");
+ const cuda = @import("cuda");
+ const core = @import("core");
+ const cfg = @import("shape.zig");
+@@ -203,11 +204,431 @@ fn isModeloptConfig(gpa: std.mem.Allocator, bytes: []const u8) bool {
+     return std.ascii.eqlIgnoreCase(qm.string, "modelopt");
+ }
+ 
++
++const c_io = struct {
++    extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
++    extern "c" fn close(fd: c_int) c_int;
++    extern "c" fn read(fd: c_int, buf: [*]u8, count: usize) isize;
++    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) isize;
++    extern "c" fn fdatasync(fd: c_int) c_int;
++    extern "c" fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) c_int;
++    extern "c" fn rename(old: [*:0]const u8, new: [*:0]const u8) c_int;
++    extern "c" fn unlink(path: [*:0]const u8) c_int;
++    extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
++    extern "c" fn __errno_location() *c_int;
++
++    const O_RDONLY: c_int = 0;
++    const O_WRONLY: c_int = 1;
++    const O_CREAT: c_int = 0o100;
++    const O_EXCL: c_int = 0o200;
++    const O_NOFOLLOW: c_int = switch (builtin.cpu.arch) {
++        .aarch64, .aarch64_be, .arm, .armeb => 0o100000,
++        else => 0o400000,
++    };
++    const O_CLOEXEC: c_int = 0o2000000;
++    const EINTR: c_int = 4;
++    const EEXIST: c_int = 17;
++    const FADV_SEQUENTIAL: c_int = 2;
++    const FADV_DONTNEED: c_int = 4;
++
++    fn getErrno() c_int {
++        return __errno_location().*;
++    }
++
++    fn openReadNoFollow(path: [*:0]const u8) c_int {
++        while (true) {
++            const fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
++            if (fd < 0 and getErrno() == EINTR) continue;
++            return fd;
++        }
++    }
++
++    fn openReadFollow(path: [*:0]const u8) c_int {
++        while (true) {
++            const fd = open(path, O_RDONLY | O_CLOEXEC);
++            if (fd < 0 and getErrno() == EINTR) continue;
++            return fd;
++        }
++    }
++
++    fn openCreateExcl(path: [*:0]const u8, mode: c_uint) c_int {
++        while (true) {
++            const fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
++            if (fd < 0 and getErrno() == EINTR) continue;
++            return fd;
++        }
++    }
++
++    fn fdatasyncRetry(fd: c_int) c_int {
++        while (true) {
++            const rc = fdatasync(fd);
++            if (rc < 0 and getErrno() == EINTR) continue;
++            return rc;
++        }
++    }
++
++    fn isRegularFd(fd: c_int) bool {
++        var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
++        const rc = std.c.statx(fd, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
++        if (rc != 0) return false;
++        return (@as(u32, stx.mode) & std.os.linux.S.IFMT) == std.os.linux.S.IFREG;
++    }
++};
++
++const CacheHdr = extern struct {
++    magic: [8]u8,
++    rank: u32,
++    world: u32,
++    layers: u32,
++    hidden: u32,
++    experts: u32,
++    intermediate: u32,
++    vocab: u32,
++    flags: u32,
++    cfg_hash: [32]u8,
++};
++
++const BlobHdr = extern struct { idx: u64, len: u64 };
++const CacheEnd = extern struct { magic: [8]u8, count: u64 };
++
++fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
++    return std.mem.order(u8, a, b) == .lt;
++}
++
++fn hashSingleSafetensors(gpa: std.mem.Allocator, hasher: *std.crypto.hash.sha2.Sha256, dir: []const u8, name: []const u8) void {
++    var path_buf: [1024]u8 = undefined;
++    _ = RankCache.fmtZ(&path_buf, "{s}/{s}", .{ dir, name }) orelse return;
++    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
++    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
++    if (std.c.statx(std.os.linux.AT.FDCWD, path_z, 0, .{ .SIZE = true, .MTIME = true }, &stx) != 0) return;
++    hasher.update("SINGLE\x00");
++    hasher.update(name);
++    hasher.update("\x00");
++    hasher.update(std.mem.asBytes(&stx.size));
++    hasher.update(std.mem.asBytes(&stx.mtime));
++    const fd = c_io.openReadFollow(path_z);
++    if (fd < 0) return;
++    defer _ = c_io.close(fd);
++    var hlen_le: [8]u8 = undefined;
++    if (!RankCache.readExact(fd, &hlen_le)) return;
++    const hlen: u64 = std.mem.readInt(u64, &hlen_le, .little);
++    if (hlen == 0 or hlen > (4 << 20)) return;
++    const hbuf = gpa.alloc(u8, @intCast(hlen)) catch return;
++    defer gpa.free(hbuf);
++    if (!RankCache.readExact(fd, hbuf)) return;
++    hasher.update(&hlen_le);
++    hasher.update(hbuf);
++}
++
++fn computeCheckpointHash(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, config_bytes: []const u8) [32]u8 {
++    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
++    hasher.update("TFI2RC02\x00CFG\x00");
++    const cfg_len: u64 = config_bytes.len;
++    hasher.update(std.mem.asBytes(&cfg_len));
++    hasher.update(config_bytes);
++
++    if (std.fs.path.join(gpa, &.{ dir, "hf_quant_config.json" })) |qpath| {
++        defer gpa.free(qpath);
++        if (std.Io.Dir.cwd().readFileAlloc(io, qpath, gpa, .limited(4 << 20))) |qbytes| {
++            defer gpa.free(qbytes);
++            const qlen: u64 = qbytes.len;
++            hasher.update("HFQ\x00");
++            hasher.update(std.mem.asBytes(&qlen));
++            hasher.update(qbytes);
++        } else |_| {}
++    } else |_| {}
++
++    var hashed_shards = false;
++    if (std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" })) |ipath| {
++        defer gpa.free(ipath);
++        if (std.Io.Dir.cwd().readFileAlloc(io, ipath, gpa, .limited(16 << 20))) |ibytes| {
++            defer gpa.free(ibytes);
++            const ilen: u64 = ibytes.len;
++            hasher.update("IDX\x00");
++            hasher.update(std.mem.asBytes(&ilen));
++            hasher.update(ibytes);
++            if (std.json.parseFromSlice(std.json.Value, gpa, ibytes, .{})) |parsed| {
++                defer parsed.deinit();
++                if (parsed.value == .object) {
++                    if (parsed.value.object.get("weight_map")) |wm| {
++                        if (wm == .object) {
++                            var shards: std.ArrayList([]const u8) = .empty;
++                            defer shards.deinit(gpa);
++                            var it = wm.object.iterator();
++                            while (it.next()) |entry| {
++                                if (entry.value_ptr.* == .string) {
++                                    shards.append(gpa, entry.value_ptr.string) catch break;
++                                }
++                            }
++                            std.mem.sort([]const u8, shards.items, {}, strLessThan);
++                            var prev: ?[]const u8 = null;
++                            var path_buf: [1024]u8 = undefined;
++                            for (shards.items) |sname| {
++                                if (prev) |p| if (std.mem.eql(u8, p, sname)) continue;
++                                prev = sname;
++                                hashed_shards = true;
++                                hasher.update("SHARD\x00");
++                                hasher.update(sname);
++                                hasher.update("\x00");
++                                if (RankCache.fmtZ(&path_buf, "{s}/{s}", .{ dir, sname })) |_| {
++                                    var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
++                                    if (std.c.statx(std.os.linux.AT.FDCWD, @ptrCast(&path_buf), 0, .{ .SIZE = true, .MTIME = true }, &stx) == 0) {
++                                        hasher.update(std.mem.asBytes(&stx.size));
++                                        hasher.update(std.mem.asBytes(&stx.mtime));
++                                    } else {
++                                        hasher.update("STATERR\x00");
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            } else |_| {}
++        } else |_| {}
++    } else |_| {}
++
++    if (!hashed_shards) {
++        hashSingleSafetensors(gpa, &hasher, dir, "model.safetensors");
++    }
++
++    var out: [32]u8 = undefined;
++    hasher.final(&out);
++    return out;
++}
++
++const RankCache = struct {
++    gpa: std.mem.Allocator,
++    mode: enum { read, write },
++    fd: c_int = -1,
++    offset: u64 = 0,
++    evicted: u64 = 0,
++    blob_idx: u64 = 0,
++    scratch: []u8 = &.{},
++    final_buf: [512]u8 = undefined,
++    final_len: usize = 0,
++    tmp_buf: [512]u8 = undefined,
++    tmp_len: usize = 0,
++    finished: bool = false,
++
++    fn fmtZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?usize {
++        const out = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch return null;
++        buf[out.len] = 0;
++        return out.len;
++    }
++
++    fn readExact(fd: c_int, dst: []u8) bool {
++        var off: usize = 0;
++        while (off < dst.len) {
++            const want: usize = @min(dst.len - off, 64 << 20);
++            const n = c_io.read(fd, dst.ptr + off, want);
++            if (n < 0) {
++                if (c_io.getErrno() == c_io.EINTR) continue;
++                return false;
++            }
++            if (n == 0) return false;
++            off += @intCast(n);
++        }
++        return true;
++    }
++
++    fn writeExact(fd: c_int, src: []const u8) bool {
++        var off: usize = 0;
++        while (off < src.len) {
++            const want: usize = @min(src.len - off, 64 << 20);
++            const n = c_io.write(fd, src.ptr + off, want);
++            if (n < 0) {
++                if (c_io.getErrno() == c_io.EINTR) continue;
++                return false;
++            }
++            if (n == 0) return false;
++            off += @intCast(n);
++        }
++        return true;
++    }
++
++    fn open(gpa: std.mem.Allocator, c: cfg.Config, rank: usize, world: usize, is_modelopt: bool, bf16_dense: bool, cfg_hash: [32]u8) ?RankCache {
++        if (!is_modelopt) return null;
++        const env_ptr = std.c.getenv("TF_INKLING2_RANK_CACHE") orelse return null;
++        const cache_dir = std.mem.span(env_ptr);
++        if (cache_dir.len == 0 or cache_dir.len > 400) return null;
++        var rc: RankCache = .{ .gpa = gpa, .mode = .write };
++        rc.final_len = fmtZ(&rc.final_buf, "{s}/inkling2_r{d}_w{d}.rankcache", .{ cache_dir, rank, world }) orelse return null;
++        const final_z: [*:0]const u8 = @ptrCast(&rc.final_buf);
++        const want_hdr: CacheHdr = .{
++            .magic = "TFI2RC02".*,
++            .rank = @intCast(rank),
++            .world = @intCast(world),
++            .layers = @intCast(c.layers),
++            .hidden = @intCast(c.hidden),
++            .experts = @intCast(c.experts),
++            .intermediate = @intCast(c.intermediate),
++            .vocab = @intCast(c.vocab),
++            .flags = (@as(u32, @intFromBool(is_modelopt))) | (@as(u32, @intFromBool(bf16_dense)) << 1),
++            .cfg_hash = cfg_hash,
++        };
++        const rfd = c_io.openReadNoFollow(final_z);
++        if (rfd >= 0) {
++            var got: CacheHdr = std.mem.zeroes(CacheHdr);
++            if (c_io.isRegularFd(rfd) and readExact(rfd, std.mem.asBytes(&got)) and std.mem.eql(u8, std.mem.asBytes(&got), std.mem.asBytes(&want_hdr))) {
++                _ = c_io.posix_fadvise(rfd, 0, 0, c_io.FADV_SEQUENTIAL);
++                rc.mode = .read;
++                rc.fd = rfd;
++                rc.offset = @sizeOf(CacheHdr);
++                std.log.info("inkling2: rank {d}/{d} local rank-cache HIT ({s})", .{ rank, world, rc.final_buf[0..rc.final_len] });
++                return rc;
++            }
++            _ = c_io.close(rfd);
++            std.log.warn("inkling2: rank {d}/{d} local rank-cache header mismatch or non-regular file — rebuilding", .{ rank, world });
++        }
++        var dir_buf: [512]u8 = undefined;
++        if (fmtZ(&dir_buf, "{s}", .{cache_dir})) |_| _ = c_io.mkdir(@ptrCast(&dir_buf), 0o755);
++
++        const pid: u64 = @intCast(@max(std.c.getpid(), 0));
++        var wfd: c_int = -1;
++        var attempt: u32 = 0;
++        while (attempt < 16) : (attempt += 1) {
++            rc.tmp_len = if (attempt == 0)
++                (fmtZ(&rc.tmp_buf, "{s}/inkling2_r{d}_w{d}.rankcache.tmp.{d}", .{ cache_dir, rank, world, pid }) orelse return null)
++            else
++                (fmtZ(&rc.tmp_buf, "{s}/inkling2_r{d}_w{d}.rankcache.tmp.{d}.{d}", .{ cache_dir, rank, world, pid, attempt }) orelse return null);
++            const tmp_z: [*:0]const u8 = @ptrCast(&rc.tmp_buf);
++            wfd = c_io.openCreateExcl(tmp_z, @as(c_uint, 0o600));
++            if (wfd >= 0) break;
++            if (c_io.getErrno() != c_io.EEXIST) break;
++        }
++        if (wfd < 0) {
++            std.log.warn("inkling2: rank {d}/{d} cannot create exclusive rank-cache temp file in {s} — uncached", .{ rank, world, cache_dir });
++            return null;
++        }
++        const tmp_z: [*:0]const u8 = @ptrCast(&rc.tmp_buf);
++        if (!writeExact(wfd, std.mem.asBytes(&want_hdr))) {
++            _ = c_io.close(wfd);
++            _ = c_io.unlink(tmp_z);
++            return null;
++        }
++        rc.mode = .write;
++        rc.fd = wfd;
++        rc.offset = @sizeOf(CacheHdr);
++        std.log.info("inkling2: rank {d}/{d} local rank-cache MISS — building {s}", .{ rank, world, rc.final_buf[0..rc.final_len] });
++        return rc;
++    }
++
++    fn invalidateCorrupt(rc: *RankCache) void {
++        if (rc.fd >= 0) {
++            _ = c_io.close(rc.fd);
++            rc.fd = -1;
++        }
++        if (rc.final_len > 0) _ = c_io.unlink(@ptrCast(&rc.final_buf));
++    }
++
++    fn readBlob(rc: *RankCache, expected_len: usize) ![]const u8 {
++        var bh: BlobHdr = .{ .idx = 0, .len = 0 };
++        if (!readExact(rc.fd, std.mem.asBytes(&bh))) {
++            rc.invalidateCorrupt();
++            std.log.warn("inkling2: rank-cache truncated/EOF reading header at blob {d} — removed, falling back to uncached load", .{rc.blob_idx});
++            return error.RankCacheCorrupt;
++        }
++        if (bh.idx != rc.blob_idx or bh.len != expected_len) {
++            rc.invalidateCorrupt();
++            std.log.warn("inkling2: rank-cache corrupt at blob {d} (got idx={d} len={d}, want len={d}) — removed, falling back to uncached load", .{ rc.blob_idx, bh.idx, bh.len, expected_len });
++            return error.RankCacheCorrupt;
++        }
++        if (rc.scratch.len < expected_len) {
++            if (rc.scratch.len > 0) rc.gpa.free(rc.scratch);
++            rc.scratch = &.{};
++            rc.scratch = try rc.gpa.alloc(u8, expected_len);
++        }
++        const slice = rc.scratch[0..expected_len];
++        if (!readExact(rc.fd, slice)) {
++            rc.invalidateCorrupt();
++            std.log.warn("inkling2: rank-cache truncated/EOF reading payload at blob {d} (want {d} bytes) — removed, falling back to uncached load", .{ rc.blob_idx, expected_len });
++            return error.RankCacheCorrupt;
++        }
++        rc.blob_idx += 1;
++        rc.offset += @sizeOf(BlobHdr) + expected_len;
++        return slice;
++    }
++
++    fn writeBlob(rc: *RankCache, bytes: []const u8) void {
++        if (rc.fd < 0) return;
++        const bh: BlobHdr = .{ .idx = rc.blob_idx, .len = bytes.len };
++        if (!writeExact(rc.fd, std.mem.asBytes(&bh)) or !writeExact(rc.fd, bytes)) {
++            _ = c_io.close(rc.fd);
++            rc.fd = -1;
++            _ = c_io.unlink(@ptrCast(&rc.tmp_buf));
++            std.log.warn("inkling2: rank-cache write failed at blob {d} — disabled for this load", .{rc.blob_idx});
++            return;
++        }
++        rc.blob_idx += 1;
++        rc.offset += @sizeOf(BlobHdr) + bytes.len;
++    }
++
++    fn evictPages(rc: *RankCache) void {
++        if (rc.fd < 0 or rc.offset <= rc.evicted) return;
++        if (rc.mode == .write) _ = c_io.fdatasyncRetry(rc.fd);
++        const span = rc.offset - rc.evicted;
++        _ = c_io.posix_fadvise(rc.fd, @intCast(rc.evicted), @intCast(span), c_io.FADV_DONTNEED);
++        rc.evicted = rc.offset;
++    }
++
++    fn finish(rc: *RankCache) !void {
++        if (rc.fd < 0) return;
++        if (rc.mode == .read) {
++            var end: CacheEnd = .{ .magic = @splat(0), .count = 0 };
++            if (!readExact(rc.fd, std.mem.asBytes(&end))) {
++                rc.invalidateCorrupt();
++                std.log.warn("inkling2: rank-cache truncated/EOF reading footer after {d} blobs — removed, falling back to uncached load", .{rc.blob_idx});
++                return error.RankCacheCorrupt;
++            }
++            if (!std.mem.eql(u8, &end.magic, "TFI2END1") or end.count != rc.blob_idx) {
++                rc.invalidateCorrupt();
++                std.log.warn("inkling2: rank-cache corrupt footer (got count={d}, want {d}) — removed, falling back to uncached load", .{ end.count, rc.blob_idx });
++                return error.RankCacheCorrupt;
++            }
++            rc.evictPages();
++            _ = c_io.close(rc.fd);
++            rc.fd = -1;
++            rc.finished = true;
++            std.log.info("inkling2: local rank-cache loaded {d} blobs ({d:.2} GiB)", .{ rc.blob_idx, @as(f64, @floatFromInt(rc.offset)) / @as(f64, 1 << 30) });
++        } else {
++            const end: CacheEnd = .{ .magic = "TFI2END1".*, .count = rc.blob_idx };
++            if (!writeExact(rc.fd, std.mem.asBytes(&end)) or c_io.fdatasyncRetry(rc.fd) != 0) {
++                _ = c_io.close(rc.fd);
++                rc.fd = -1;
++                _ = c_io.unlink(@ptrCast(&rc.tmp_buf));
++                return;
++            }
++            _ = c_io.posix_fadvise(rc.fd, 0, 0, c_io.FADV_DONTNEED);
++            _ = c_io.close(rc.fd);
++            rc.fd = -1;
++            if (c_io.rename(@ptrCast(&rc.tmp_buf), @ptrCast(&rc.final_buf)) == 0) {
++                rc.finished = true;
++                std.log.info("inkling2: local rank-cache saved {d} blobs ({d:.2} GiB) -> {s}", .{ rc.blob_idx, @as(f64, @floatFromInt(rc.offset)) / @as(f64, 1 << 30), rc.final_buf[0..rc.final_len] });
++            } else {
++                _ = c_io.unlink(@ptrCast(&rc.tmp_buf));
++            }
++        }
++    }
++
++    fn deinit(rc: *RankCache) void {
++        if (rc.scratch.len > 0) {
++            rc.gpa.free(rc.scratch);
++            rc.scratch = &.{};
++        }
++        if (rc.fd >= 0) {
++            _ = c_io.close(rc.fd);
++            rc.fd = -1;
++        }
++        if (rc.mode == .write and !rc.finished and rc.tmp_len > 0) _ = c_io.unlink(@ptrCast(&rc.tmp_buf));
++    }
++};
++
+ const Loader = struct {
+     gpa: std.mem.Allocator,
+     w: *Weights,
+     ck: *core.Checkpoint,
+     sink: exl3.Sink,
++    rc: ?*RankCache = null,
+     buf: [192]u8 = undefined,
+     name: []const u8 = "",
+ 
+@@ -225,18 +646,29 @@ const Loader = struct {
+         return t;
+     }
+ 
++    fn readCached(L: *Loader, nbytes: usize) !?u64 {
++        const rc = L.rc orelse return null;
++        if (rc.mode != .read) return null;
++        const data = try rc.readBlob(nbytes);
++        return try L.sink.put(L.sink.ctx, data);
++    }
++
+     fn put(L: *Loader, bytes: []const u8) !u64 {
++        if (try L.readCached(bytes.len)) |ptr| return ptr;
++        if (L.rc) |rc| if (rc.mode == .write) rc.writeBlob(bytes);
+         return L.sink.put(L.sink.ctx, bytes);
+     }
+ 
+     /// Rows [lo, hi) of a stored row-major tensor whose rows are `row_bytes` long.
+     fn rows(L: *Loader, t: Tensor, lo: usize, hi: usize) !u64 {
+         const rb = t.bytes.len / t.dim(0);
++        if (try L.readCached((hi - lo) * rb)) |ptr| return ptr;
+         return L.put(t.bytes[lo * rb .. hi * rb]);
+     }
+ 
+     /// Columns [lo, hi) of every row of a stored 2-D bf16 tensor.
+     fn cols(L: *Loader, t: Tensor, lo: usize, hi: usize) !u64 {
++        if (try L.readCached(t.dim(0) * 2 * (hi - lo))) |ptr| return ptr;
+         const n = t.dim(1);
+         var out: std.ArrayList(u8) = .empty;
+         defer out.deinit(L.gpa);
+@@ -260,6 +692,7 @@ const Loader = struct {
+     /// Slice 3D tensor [E, N_full, rb] along dim 1 to [E, hi - lo, rb] and upload.
+     fn slice3dDim1(L: *Loader, t: Tensor, E: usize, N_full: usize, rb: usize, lo: usize, hi: usize) !u64 {
+         const N_part = hi - lo;
++        if (try L.readCached(E * N_part * rb)) |ptr| return ptr;
+         const out = try L.gpa.alloc(u8, E * N_part * rb);
+         defer L.gpa.free(out);
+         const src_e_stride = N_full * rb;
+@@ -275,6 +708,7 @@ const Loader = struct {
+     fn slice3dDim2(L: *Loader, t: Tensor, E: usize, H: usize, rb_full: usize, byte_lo: usize, byte_hi: usize) !u64 {
+         const rb_part = byte_hi - byte_lo;
+         const total_rows = E * H;
++        if (try L.readCached(total_rows * rb_part)) |ptr| return ptr;
+         const out = try L.gpa.alloc(u8, total_rows * rb_part);
+         defer L.gpa.free(out);
+         for (0..total_rows) |r| {
+@@ -408,32 +842,21 @@ const Loader = struct {
+     }
+ };
+ 
+-/// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
+-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
+-    const book: ?exl3.Codebook = blk: {
+-        const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+-        defer gpa.free(path);
+-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+-        defer gpa.free(bytes);
+-        if (isModeloptConfig(gpa, bytes)) break :blk null;
+-        break :blk try exl3.admit(gpa, bytes); // exllamav3 1.x on mul1, or mcg experts, before a tensor is read
+-    };
+-    const is_modelopt = book == null;
+-    var ck = try core.Checkpoint.openModel(gpa, io, dir);
+-    defer core.checkpoint.cache.close(&ck);
+-    // An EXL3 checkpoint whose attention is stored as BF16 .weight tensors quantized its routed experts alone
+-    const bf16_dense = is_modelopt or ck.has(prefix ++ "layers.0.attn.wq_du.weight");
+-    if (book == .mcg and !bf16_dense) {
+-        std.log.err("inkling2: an mcg EXL3 checkpoint needs BF16 dense weights (no {s}layers.0.attn.wq_du.weight)", .{prefix});
+-        return error.UnsupportedExl3;
+-    }
+-    if (!is_modelopt) std.log.info("inkling2: EXL3 {s} routed experts, {s} dense weights", .{ @tagName(book.?), if (bf16_dense) "BF16" else "EXL3" });
+-    const padded: usize = if (bf16_dense) c.vocab else blk: {
+-        const head_svh = try ck.get(prefix ++ "unembed.svh");
+-        const p = head_svh.dim(0);
+-        if (p < c.vocab or p % 128 != 0) return error.UnexpectedInkling2Tensor;
+-        break :blk p;
+-    };
++fn loadPass(
++    gpa: std.mem.Allocator,
++    d: *const cuda.Driver,
++    dense: *cuda.exl3.Dense,
++    stream: cuda.Stream,
++    ck: *core.Checkpoint,
++    c: cfg.Config,
++    rank: usize,
++    world: usize,
++    f8: Fp8Load,
++    is_modelopt: bool,
++    bf16_dense: bool,
++    padded: usize,
++    rc: ?*RankCache,
++) !Weights {
+     var w: Weights = .{ .gpa = gpa, .d = d, .config = c, .share = undefined, .is_modelopt = is_modelopt, .bf16_dense = bf16_dense, .padded_vocab = padded };
+     if ((f8.dense or f8.head) and (!bf16_dense or f8.k == null)) {
+         std.log.warn("inkling2: TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8 take BF16 dense weights; this checkpoint keeps its own", .{});
+@@ -443,12 +866,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     }
+     const u = w.units();
+     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
+-    errdefer w.deinit();
+-    var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
++    errdefer {
++        stream.synchronize() catch {};
++        ck.release();
++        w.deinit();
++    }
++    var L: Loader = .{ .gpa = gpa, .w = &w, .ck = ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream }, .rc = rc };
+     w.layers = try gpa.alloc(Layer, c.layers);
+     for (w.layers, 0..) |*l, i| {
+         l.* = try L.layer(@intCast(i));
+         if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
++        if (L.rc) |r| r.evictPages();
+         ck.release(); // the pages read so far, before they crowd the device's allocations
+     }
+     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
+@@ -461,8 +889,54 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+         w.head = .{ .bf16 = .{ .ptr = try L.rows(head_t, v.lo, v.hi), .n = @intCast(v.len()), .k = c.hidden } };
+         if (w.head_fp8) w.head = try w.toQ8(f8.k.?, stream, w.head);
+     } else {
+-        w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
++        w.head = .{ .exl3 = try exl3.linear(gpa, ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
+     }
++    if (L.rc) |r| try r.finish();
+     try stream.synchronize();
+     return w;
+ }
++
++/// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
++pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
++    var cfg_hash: [32]u8 = @splat(0);
++    const book: ?exl3.Codebook = blk: {
++        const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++        defer gpa.free(path);
++        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
++        defer gpa.free(bytes);
++        if (isModeloptConfig(gpa, bytes)) {
++            if (std.c.getenv("TF_INKLING2_RANK_CACHE") != null) {
++                cfg_hash = computeCheckpointHash(gpa, io, dir, bytes);
++            }
++            break :blk null;
++        }
++        break :blk try exl3.admit(gpa, bytes); // exllamav3 1.x on mul1, or mcg experts, before a tensor is read
++    };
++    const is_modelopt = book == null;
++    var ck = try core.Checkpoint.openModel(gpa, io, dir);
++    defer core.checkpoint.cache.close(&ck);
++    // An EXL3 checkpoint whose attention is stored as BF16 .weight tensors quantized its routed experts alone
++    const bf16_dense = is_modelopt or ck.has(prefix ++ "layers.0.attn.wq_du.weight");
++    if (book == .mcg and !bf16_dense) {
++        std.log.err("inkling2: an mcg EXL3 checkpoint needs BF16 dense weights (no {s}layers.0.attn.wq_du.weight)", .{prefix});
++        return error.UnsupportedExl3;
++    }
++    if (!is_modelopt) std.log.info("inkling2: EXL3 {s} routed experts, {s} dense weights", .{ @tagName(book.?), if (bf16_dense) "BF16" else "EXL3" });
++    const padded: usize = if (bf16_dense) c.vocab else blk: {
++        const head_svh = try ck.get(prefix ++ "unembed.svh");
++        const p = head_svh.dim(0);
++        if (p < c.vocab or p % 128 != 0) return error.UnexpectedInkling2Tensor;
++        break :blk p;
++    };
++    var rc_opt = RankCache.open(gpa, c, rank, world, is_modelopt, bf16_dense, cfg_hash);
++    defer if (rc_opt) |*rc| rc.deinit();
++    return loadPass(gpa, d, dense, stream, &ck, c, rank, world, f8, is_modelopt, bf16_dense, padded, if (rc_opt) |*rc| rc else null) catch |err| {
++        if (err == error.RankCacheCorrupt) {
++            if (rc_opt) |*rc| rc.deinit();
++            rc_opt = null;
++            std.log.warn("inkling2: rank {d}/{d} retrying uncached load after corrupt rank-cache", .{ rank, world });
++            return try loadPass(gpa, d, dense, stream, &ck, c, rank, world, f8, is_modelopt, bf16_dense, padded, null);
++        }
++        return err;
++    };
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 0db25d1..dcc8b00 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -211,6 +211,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_TAP48_PRENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's tap 48 is the last layer's output before the final mix and norm; unset or blank is 0, the normed row)" },
+     .{ .name = "TF_INKLING2_TAP_SHIFT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's taps 5..41 are those layers' outputs, not their inputs; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ORDERED_EXCHANGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt-call partials meet as an ordered fp32 reduce-scatter and a bf16 all-gather; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_RANK_CACHE", .scope = .inkling2, .kind = .path, .forms = "local directory for pre-sliced per-rank ModelOpt weights cache (unset: disabled)" },
+     .{ .name = "TF_INKLING2_MIX_CLUSTER", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' residual mix with a query from an 8-CTA cluster a row, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTE_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' router scores and picks in one launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: calls of up to 32 rows run the K and V short convs inside the attention prep launch, the same bits; unset or blank is 1)" },
