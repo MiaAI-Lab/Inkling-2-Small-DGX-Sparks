@@ -132,6 +132,27 @@ if (( have_image )); then
     else cat "$STATE_DIR/args.err" >&2; die "tensorfold-native serve rejects these arguments; nothing was changed"; fi
   fi
 fi
+# Patch 0121 can leave more anonymous memory resident after a faster load.
+# Check before stopping the current server. With read-ahead off, skip the probes.
+if [[ "${TF_INKLING2_LOAD_PREFETCH:-0}" != 0 ]]; then
+  [[ "$TF_INKLING2_LOAD_PREFETCH" =~ ^([1-9]|1[0-6])$ ]] || die "TF_INKLING2_LOAD_PREFETCH must be 0..16"
+  MIN_SWAP_GIB="${MIN_SWAP_GIB:-4}"
+  [[ "$MIN_SWAP_GIB" =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "MIN_SWAP_GIB must be a whole number of GiB (0..999999)"
+  check_swap() {   # rank, SwapTotal in KiB
+    local rank=$1 kib=${2:-0} msg
+    if [[ "$kib" =~ ^[0-9]+$ ]] && (( 10#$kib >= MIN_SWAP_GIB * 1048576 )); then
+      log "Rank $rank: $((10#$kib / 1048576)) GiB swap"
+      return
+    fi
+    msg="rank $rank needs at least $MIN_SWAP_GIB GiB swap for checkpoint read-ahead. Disable it with TF_INKLING2_LOAD_PREFETCH=0"
+    if (( DRY )) || [[ "${SWAP_CHECK:-1}" == 0 ]]; then warn "$msg"; else die "$msg (SWAP_CHECK=0 overrides)"; fi
+  }
+  check_swap 0 "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+  for i in $(worker_ids); do
+    check_swap "$i" "$(wssh_n "$i" awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  done
+fi
+
 # Only this TP's ranks are stopped here (a TP=2 start leaves spark3/spark4 alone); ./stop.sh alone cleans all four.
 last_tp=$(cat "$STATE_DIR/launched_tp" 2>/dev/null || true)
 if [[ "$last_tp" =~ ^[0-9]+$ ]] && (( last_tp > TP )); then
