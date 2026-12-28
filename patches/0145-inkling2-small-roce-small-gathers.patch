@@ -1,0 +1,188 @@
+From b2e701f3cf18477823686ff74910fc7ac0e9e210 Mon Sep 17 00:00:00 2001
+From: volfco <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 08:14:25 -0800
+Subject: [PATCH] 0145 inkling2: Use one RoCE stripe through 16 KiB and check
+ the kernel threshold
+
+---
+ zig/kernels/cuda/roce_gather.cu | 74 ++++++++++++++-------------------
+ zig/src/cuda/roce.zig           | 11 +++--
+ zig/src/cuda/roce_layout.zig    | 27 ++++++++++++
+ 3 files changed, 67 insertions(+), 45 deletions(-)
+
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index bf7e948..2f9e285 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -8,4 +8,10 @@ namespace {
+ constexpr int C_SEQ = 0, C_NBYTES = 1, C_ERROR = 3, C_HCA = 4, C_PEER = 5;  // ctrl words (C_NBYTES + slot)
+ constexpr int FLAG_STRIDE = 128;
++// Up to this many bytes a gather uses one HCA (roce_layout.zig single_hca_bytes), and the kernel must wait for that one's
++// flag alone. The empty kernel below names the limit this image was built with; roce.zig refuses an image without its own.
++#define TF_ROCE_SINGLE_HCA_BYTES 16384
++#define TF_ROCE_LIMIT_NAME_(n) roce_single_hca_##n
++#define TF_ROCE_LIMIT_NAME(n) TF_ROCE_LIMIT_NAME_(n)
++constexpr uint32_t kRoceSingleHcaBytes = TF_ROCE_SINGLE_HCA_BYTES;
+ // counters (device memory, u32): epoch, poison, then stage and tail arrivals for each grid size class
+ constexpr int K_EPOCH = 0, K_POISON = 1, K_CLASSES = 4;
+@@ -46,6 +52,29 @@ __device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "
+ __device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "memory"); }
+
++// Wait on active stripes only. Flag addresses still use the negotiated stride.
++__device__ __forceinline__ void wait_peer_flags(
++    int tid, int packs, int rank, int peers, int n_hca, uint32_t seq, uint32_t slot,
++    const char* flags, uint32_t* ctrl, uint32_t* counters, uint32_t spin_limit) {
++    const int wait_hca = (n_hca > 1 && static_cast<uint32_t>(packs) * 16u <= kRoceSingleHcaBytes) ? 1 : n_hca;
++    if (tid < peers * wait_hca) {
++        const int p = tid / wait_hca, h = tid - p * wait_hca;
++        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
++        uint32_t polls = 0;
++        while (ld_acquire_sys(flag) != seq) {
++            if (++polls >= spin_limit) {
++                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
++                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
++                st_relaxed_sys(ctrl + C_ERROR, seq);
++                st_release_gpu(counters + K_POISON, seq);
++                break;
++            }
++        }
++    }
++}
++
+ }  // namespace
+
++extern "C" __global__ void TF_ROCE_LIMIT_NAME(TF_ROCE_SINGLE_HCA_BYTES)() {}  // never launched
++
+ // in: this rank's shard (16-byte packs); out: every rank's in rank order; recv and flags: by peer number.
+ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+@@ -72,18 +101,5 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+         }
+     }
+-    if (tid < peers * n_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
+-        const int p = tid / n_hca, h = tid - p * n_hca;
+-        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+-        uint32_t polls = 0;
+-        while (ld_acquire_sys(flag) != seq) {
+-            if (++polls >= spin_limit) {
+-                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+-                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+-                st_relaxed_sys(ctrl + C_ERROR, seq);
+-                st_release_gpu(counters + K_POISON, seq);
+-                break;
+-            }
+-        }
+-    }
++    wait_peer_flags(tid, packs, rank, peers, n_hca, seq, slot, flags, ctrl, counters, spin_limit);
+     __syncthreads();
+     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {  // 4. every shard in rank order: this one from in, each peer's from its slot
+@@ -192,18 +208,5 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+         }
+     }
+-    if (tid < peers * n_hca) {
+-        const int p = tid / n_hca, h = tid - p * n_hca;
+-        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+-        uint32_t polls = 0;
+-        while (ld_acquire_sys(flag) != seq) {
+-            if (++polls >= spin_limit) {
+-                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+-                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+-                st_relaxed_sys(ctrl + C_ERROR, seq);
+-                st_release_gpu(counters + K_POISON, seq);
+-                break;
+-            }
+-        }
+-    }
++    wait_peer_flags(tid, packs, rank, peers, n_hca, seq, slot, flags, ctrl, counters, spin_limit);
+     __syncthreads();
+     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+@@ -248,18 +251,5 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+         }
+     }
+-    if (tid < peers * n_hca) {
+-        const int p = tid / n_hca, h = tid - p * n_hca;
+-        const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+-        uint32_t polls = 0;
+-        while (ld_acquire_sys(flag) != seq) {
+-            if (++polls >= spin_limit) {
+-                st_relaxed_sys(ctrl + C_HCA, (uint32_t)h);
+-                st_relaxed_sys(ctrl + C_PEER, (uint32_t)(p < rank ? p : p + 1));
+-                st_relaxed_sys(ctrl + C_ERROR, seq);
+-                st_release_gpu(counters + K_POISON, seq);
+-                break;
+-            }
+-        }
+-    }
++    wait_peer_flags(tid, packs, rank, peers, n_hca, seq, slot, flags, ctrl, counters, spin_limit);
+     __syncthreads();
+     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 01022ec..f2125e9 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -219,4 +219,8 @@ pub const Gather = struct {
+         g.f_ar_bf16 = try g.module.function("roce_allreduce_bf16");
+         g.f_ar_f32_bf16 = try g.module.function("roce_allreduce_f32_to_bf16");
++        if (g.n_hca > 1) _ = g.module.function(layout.single_hca_symbol) catch {
++            g.fail("the kernel image was built for another single-HCA limit than this engine's {d} bytes (no {s}): rebuild the kernels with the engine", .{ layout.single_hca_bytes, layout.single_hca_symbol });
++            return error.StaleKernelImage;
++        };
+         errdefer g.closeHcas();
+         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
+@@ -397,14 +401,15 @@ pub const Gather = struct {
+         const peers: u32 = @as(u32, g.world) - 1;
+         const base = @intFromPtr(g.region.bytes.ptr);
++        const active = layout.activeStripes(g.plan.stripes, nbytes);
+         const packs = nbytes / 16;
+         var seq_copy: u32 = seq;
+         var offset: u64 = 0;
+-        for (0..g.plan.stripes) |s| {
++        for (0..active) |s| {
+             for (0..g.n_hca) |h| if (roce_pairs.uses(&g.plan, s, h)) while (g.hcas[h].outstanding + peers > send_depth / 4) {
+                 try g.drain(h);
+                 if (!g.running.load(.monotonic)) return error.ProxyFailed;
+             };
+-            var n = packs / g.plan.stripes;
+-            if (s < packs % g.plan.stripes) n += 1;
++            var n = packs / active;
++            if (s < packs % active) n += 1;
+             const bytes: u32 = n * 16;
+             for (0..g.world) |r| if (r != g.rank) {
+diff --git a/zig/src/cuda/roce_layout.zig b/zig/src/cuda/roce_layout.zig
+index 62aa084..f190bdd 100644
+--- a/zig/src/cuda/roce_layout.zig
++++ b/zig/src/cuda/roce_layout.zig
+@@ -7,4 +7,22 @@ pub const slots = 2;
+ pub const flag_stride = 128;
+
++/// A single 4,608-element bf16 row fits on one stripe. Two rows still use both rails.
++pub const single_hca_bytes: u32 = 16384;
++
++/// The empty kernel of an image built for that threshold (roce_gather.cu). An image built for another one waits for a
++/// second HCA's flag that no post sends: the first gather between the two thresholds hangs until the timeout.
++pub const single_hca_symbol = std.fmt.comptimePrint("roce_single_hca_{d}", .{single_hca_bytes});
++
++test "RoCE gather: the kernel source and the proxy agree on the single-HCA threshold" {
++    const src = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "zig/kernels/cuda/roce_gather.cu", std.testing.allocator, .limited(1 << 20));
++    defer std.testing.allocator.free(src);
++    try std.testing.expect(std.mem.indexOf(u8, src, std.fmt.comptimePrint("#define TF_ROCE_SINGLE_HCA_BYTES {d}\n", .{single_hca_bytes})) != null);
++    try std.testing.expect(std.mem.indexOf(u8, src, "constexpr uint32_t kRoceSingleHcaBytes = TF_ROCE_SINGLE_HCA_BYTES;") != null);
++}
++
++pub fn activeStripes(stripes: u32, nbytes: u32) u32 {
++    return if (stripes > 1 and nbytes <= single_hca_bytes) 1 else stripes;
++}
++
+ /// A rank's peers in rank order, without itself: rank `peer` is this rank's peer number `peerIndex`.
+ pub fn peerIndex(rank: usize, peer: usize) usize {
+@@ -79,2 +97,11 @@ test "RoCE gather: a mesh reaches every rank, a ring of four leaves the far rank
+     for (0..2) |r| try std.testing.expectEqual(@as(?usize, null), firstUnreachable(r, 2, @as(usize, 2), &Fabric.ring));
+ }
++
++test "RoCE gather: adaptive single-HCA threshold selects 1 stripe up to 16 KiB and dual-rail above" {
++    try std.testing.expectEqual(@as(u32, 1), activeStripes(1, 32768));
++    try std.testing.expectEqual(@as(u32, 1), activeStripes(2, 16));
++    try std.testing.expectEqual(@as(u32, 1), activeStripes(2, 9216));
++    try std.testing.expectEqual(@as(u32, 1), activeStripes(2, 16384));
++    try std.testing.expectEqual(@as(u32, 2), activeStripes(2, 16400));
++    try std.testing.expectEqual(@as(u32, 2), activeStripes(2, 18432));
++}
