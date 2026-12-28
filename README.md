@@ -163,6 +163,8 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `WORKER_WEIGHTS` | `nfs` | `nfs` (mount from `spark1`) or `check` (local copy on each worker) |
 | `CONTEXT` | `524288` | Context window per stream (up to `1048576`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the paged global KV pool |
+| `TF_INKLING2_SHARED_STREAMS` | `0` (16 streams) | Set to the effective `--parallel` value (1–16) to size decode buffers and bound shared forwards (patch `0129`). At four streams this saves about 290 MiB per rank at TP=2. |
+| `TF_INKLING2_TOPK_EXCHANGE` | `0` | Set to `1` to exchange candidates when sampling with bounded top-k and no top-p or min-p cut (patch `0139`). Other draws use the usual path. |
 | `KV_DTYPE` | `int4` | KV cache format: `int4`, `fp8`, or `bf16` |
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |

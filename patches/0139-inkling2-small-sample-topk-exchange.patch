@@ -1,0 +1,331 @@
+From a38ac35380756de944ce45268c8e6c6bbc909b27 Mon Sep 17 00:00:00 2001
+From: colum <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:56:54 -0800
+Subject: [PATCH] 0139 inkling2: Exchange bounded top-k candidates across ranks
+
+The global top k is contained in the union of the local top k for the same
+ordering. Round at the original BF16 boundary and use the existing draw
+on the sorted union. Leave unsupported rules on the previous path.
+---
+ zig/kernels/cuda/sample.cu            | 90 ++++++++++++++++++++++++++-
+ zig/src/families/inkling2/engine.zig  | 12 ++++
+ zig/src/families/inkling2/sampler.zig | 90 ++++++++++++++++++++++++++-
+ zig/src/platform/environment.zig      |  1 +
+ zig/src/platform/environment_test.zig |  1 +
+ 5 files changed, 192 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index c48cc3b..562ba43 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -138,7 +138,8 @@ struct Top {
+     unsigned key, above, need, idcut;
+ };
+ 
+-__device__ Top top_keys(const Row& r, unsigned want, Shared& s) {
++template <class R>
++__device__ Top top_keys(const R& r, unsigned want, Shared& s) {
+     const unsigned t = r.t;
+     unsigned prefix = 0u, pmask = 0u, need = min(want, r.V), above = 0u, ties = 0u;
+     for (int shift = 24; shift >= 0; shift -= 8) {
+@@ -661,3 +662,90 @@ extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_race(
+         out[row] = ShardWinner{bs, bk, bi, 0u};
+     }
+ }
++
++// TF_INKLING2_TOPK_EXCHANGE (Wave 6 F5): a bounded top_k row's candidates. Each rank selects this shard's `k` largest
++// (key, id) pairs on bf16-rounded logits * 1/T, the order and the rounding tf_ink2_tobf then tf_draw_rows use: a token
++// ranked k or better over the whole row ranks k or better inside its own shard, so the ranks' union holds the global
++// top k, and sorting that union by the same (key, id) order cuts it to the same candidates. tf_draw_topk_merge then
++// runs the same pick() on them: the candidates' max is the row's max, and the top_k mass, the cuts and the keyed race
++// see the same values in the same order (bit-exact vs tf_draw_rows for bounded top_k rules). 8 bytes a candidate.
++struct RowShard {
++    const float* L;
++    unsigned V;
++    float inv_t;
++    unsigned t;
++    __device__ __forceinline__ float v(unsigned i) const { return __bfloat162float(__float2bfloat16_rn(L[i])) * inv_t; }
++};
++
++// This rank's `k` largest (key, id) of each row over its first n_real fp32 columns at col_lo; a shard with fewer than
++// k tokens fills the rest with key(-inf), which sorts below every real candidate.
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_shard_topk(
++    const float* __restrict__ L, unsigned stride, unsigned n_real, unsigned col_lo,
++    const tf_sample::Rule* __restrict__ rules, int own_rule, unsigned k, uint2* __restrict__ out) {
++    using namespace tf_sample;
++    __shared__ Shared s;
++    const unsigned row = blockIdx.x, t = threadIdx.x;
++    const Rule rl = rules[own_rule ? row : 0u];
++    const RowShard r{L + static_cast<size_t>(row) * stride, n_real, rl.inv_t, t};
++    const unsigned want = min(k, n_real);
++    const Top top = top_keys(r, want, s);
++    if (t == 0) {
++        s.fill[0] = 0u;
++        s.fill[1] = 0u;
++    }
++    __syncthreads();
++    uint2* row_out = out + static_cast<size_t>(row) * k;
++    for (unsigned i = t; i < r.V; i += TG) {
++        const unsigned kk = key(r.v(i));
++        if (kk > top.key) row_out[atomicAdd(&s.fill[0], 1u)] = make_uint2(kk, col_lo + i);
++        else if (kk == top.key && i <= top.idcut) row_out[top.above + atomicAdd(&s.fill[1], 1u)] = make_uint2(kk, col_lo + i);
++    }
++    __syncthreads();
++    for (unsigned j = want + t; j < k; j += TG) row_out[j] = make_uint2(0x007FFFFFu, 0xFFFFFFFFu);
++}
++
++// `rows` rows of every rank's candidates (rank slabs laid [world][rows][k] apart at CAND) sorted into one order, then
++// drawn under RULE[r] at position META[r] + 1; row r's token lands at TOK + r.
++extern "C" __global__ void __launch_bounds__(1024) tf_draw_topk_merge(
++    const uint2* __restrict__ CAND, unsigned world, unsigned rows, unsigned k,
++    const tf_sample::Rule* __restrict__ rules, const int* __restrict__ metas, int own_rule, unsigned* __restrict__ TOK) {
++    using namespace tf_sample;
++    const unsigned n_all = world * k;
++    if (n_all > C) return; // sample.cu's shared candidate table: k * world is checked before the launch
++    __shared__ Shared s;
++    const unsigned t = threadIdx.x, row = blockIdx.x;
++    const Rule rl = rules[own_rule ? row : 0u];
++    const unsigned position = static_cast<unsigned>(metas[own_rule ? row : 0u] + static_cast<int>(own_rule ? 0u : row) + 1);
++    unsigned sort_n = 32u;
++    while (sort_n < n_all) sort_n <<= 1;
++    for (unsigned j = t; j < sort_n; j += TG) {
++        const uint2 c = j < n_all ? CAND[(j / k) * rows * k + row * k + (j % k)] : make_uint2(0x007FFFFFu, 0xFFFFFFFFu);
++        s.ck[j] = c.x;
++        s.ci[j] = c.y;
++    }
++    __syncthreads();
++    for (unsigned q = 2; q <= sort_n; q <<= 1) {
++        for (unsigned j = q >> 1; j > 0; j >>= 1) {
++            const unsigned p = t ^ j;
++            if (p > t && p < sort_n) {
++                const unsigned ka = s.ck[t], kb = s.ck[p], ia = s.ci[t], ib = s.ci[p];
++                const bool a_first = ka > kb || (ka == kb && ia < ib);
++                if (a_first != ((t & q) == 0)) {
++                    s.ck[t] = kb;
++                    s.ck[p] = ka;
++                    s.ci[t] = ib;
++                    s.ci[p] = ia;
++                }
++            }
++            __syncthreads();
++        }
++    }
++    float m = -INFINITY;
++    for (unsigned j = t; j < n_all; j += TG) m = fmaxf(m, val(s.ck[j]));
++    m = warp_max(m);
++    if ((t & 31u) == 0u) s.fsh[t >> 5] = m;
++    __syncthreads();
++    for (unsigned g = 0; g < NSG; ++g) m = fmaxf(m, s.fsh[g]);
++    __syncthreads();
++    pick<false>(rl, m, 0.0f, n_all, position, nullptr, TOK + row, nullptr, s);
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 6faaa2d..38faf11 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -642,11 +642,15 @@ pub const Engine = struct {
+         var metas: [shared_rows]i32 = undefined;
+         var out_all: [shared_rows]u32 = undefined;
+         var all_unfiltered = e.smp.shard_sample;
++        var all_topk = e.smp.topk_exchange;
++        var kmax: usize = 0;
+         var row: usize = 0;
+         for (parts) |p| {
+             const sm = e.seqs[p.slot].sampling.?;
+             const r_rule = sampler.rule(sm);
+             if (!sampler.isUnfiltered(r_rule)) all_unfiltered = false;
++            if (!sampler.isBoundedTopK(r_rule)) all_topk = false;
++            kmax = @max(kmax, @as(usize, r_rule.top_k));
+             const first: u64 = st.pos[p.slot] - p.ids.len + 1;
+             for (0..p.ids.len) |k| {
+                 rules[row + k] = r_rule;
+@@ -656,6 +660,8 @@ pub const Engine = struct {
+         }
+         if (all_unfiltered) {
+             try e.smp.drawShardRace(e.stream, e.exchange, sh.world, sh.rank, b.logits.ptr, n, real, sh.vocab.lo, rows, rules[0..rows], metas[0..rows], true, out_all[0..rows]);
++        } else if (all_topk and kmax * sh.world <= sampler.candidate_capacity) {
++            try e.smp.drawShardTopK(e.stream, e.exchange, sh.world, sh.rank, b.logits.ptr, n, real, sh.vocab.lo, rows, rules[0..rows], metas[0..rows], true, kmax, out_all[0..rows]);
+         } else {
+             try ops.tobf(&e.m.ops, e.stream, b.logits.ptr, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
+             try e.smp.drawBatch(e.stream, e.exchange, e.spans, sh.rank, rows, rules[0..rows], metas[0..rows], out_all[0..rows]);
+@@ -720,6 +726,12 @@ pub const Engine = struct {
+                 try e.smp.drawShardRace(e.stream, e.exchange, sh.world, sh.rank, logits, n, real, sh.vocab.lo, rows, &rr, &mm, false, out);
+                 return e.gathered();
+             }
++            if (e.smp.topk_exchange and sampler.isBoundedTopK(r_rule) and @as(usize, r_rule.top_k) * sh.world <= sampler.candidate_capacity) {
++                const rr = [1]sampler.Rule{r_rule};
++                const mm = [1]i32{@intCast(first - 1)};
++                try e.smp.drawShardTopK(e.stream, e.exchange, sh.world, sh.rank, logits, n, real, sh.vocab.lo, rows, &rr, &mm, false, r_rule.top_k, out);
++                return e.gathered();
++            }
+             try ops.tobf(&e.m.ops, e.stream, logits, rows, n, real, e.smp.full.ptr, e.smp.vocab, sh.vocab.lo, n);
+             try e.smp.draw(e.stream, e.exchange, e.spans, sh.rank, rows, first, r_rule, out);
+             return e.gathered();
+diff --git a/zig/src/families/inkling2/sampler.zig b/zig/src/families/inkling2/sampler.zig
+index c3f7468..ac4080a 100644
+--- a/zig/src/families/inkling2/sampler.zig
++++ b/zig/src/families/inkling2/sampler.zig
+@@ -23,6 +23,14 @@ pub fn isUnfiltered(r: Rule) bool {
+     return r.top_k == 0 and (r.top_p <= 0.0 or r.top_p >= 1.0) and r.min_log <= -1.0e20;
+ }
+ 
++/// sample.cu's C: a row's sorted candidates live in one block's shared memory.
++pub const candidate_capacity = 1024;
++
++/// The candidate exchange's gate: a bounded top_k with no nucleus or min_p cut (the item's unmasked k).
++pub fn isBoundedTopK(r: Rule) bool {
++    return r.top_k > 0 and (r.top_p <= 0.0 or r.top_p >= 1.0) and r.min_log <= -1.0e20;
++}
++
+ /// Deterministic greedy rule for tf_draw_rows on a masked whole-vocabulary row (top_k=1 argmax, lowest-id tie-break).
+ pub fn greedyRule() Rule {
+     return .{ .inv_t = 1.0, .top_p = 1.0, .near = 0.0, .min_log = -std.math.inf(f32), .seed = 0, .top_k = 1 };
+@@ -35,6 +43,9 @@ const ShardWinner = extern struct {
+     pad: u32,
+ };
+ 
++/// One rank's candidate for a row: the kernel's order-preserving key of bf16(logit) * 1/T, then the token id.
++const Cand = extern struct { key: u32, id: u32 };
++
+ fn winnerBeats(a: ShardWinner, b: ShardWinner) bool {
+     return a.score > b.score or (a.score == b.score and (a.key > b.key or (a.key == b.key and a.id < b.id)));
+ }
+@@ -45,8 +56,11 @@ pub const Sampler = struct {
+     tf_draw: cuda.Function,
+     tf_draw_rows: cuda.Function,
+     tf_draw_shard_race: cuda.Function,
++    tf_draw_shard_topk: cuda.Function,
++    tf_draw_topk_merge: cuda.Function,
+     tf_grammar_mask: cuda.Function,
+     shard_sample: bool = true,
++    topk_exchange: bool = false,
+     vocab: usize, // a whole row's columns: every rank's padded span
+     rows: usize,
+     full: cuda.DeviceBuffer, // bf16 [rows][vocab]: every rank's columns in place
+@@ -62,8 +76,11 @@ pub const Sampler = struct {
+         const f = try m.function("tf_draw");
+         const f_rows = try m.function("tf_draw_rows");
+         const f_shard = try m.function("tf_draw_shard_race");
++        const f_topk = try m.function("tf_draw_shard_topk");
++        const f_merge = try m.function("tf_draw_topk_merge");
+         const f_mask = try m.function("tf_grammar_mask");
+         const shard_sample = try @import("sys").environment.read(bool, "TF_INKLING2_SHARD_SAMPLE", true);
++        const topk_exchange = try @import("sys").environment.read(bool, "TF_INKLING2_TOPK_EXCHANGE", false);
+         var full = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+         errdefer full.free();
+         var pack = try cuda.DeviceBuffer.alloc(d, rows * vocab * 2);
+@@ -75,7 +92,7 @@ pub const Sampler = struct {
+         var tok = try cuda.DeviceBuffer.alloc(d, rows * 4);
+         errdefer tok.free();
+         const prob = try cuda.DeviceBuffer.alloc(d, rows * 4);
+-        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .tf_grammar_mask = f_mask, .shard_sample = shard_sample, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
++        return .{ .d = d, .module = m, .tf_draw = f, .tf_draw_rows = f_rows, .tf_draw_shard_race = f_shard, .tf_draw_shard_topk = f_topk, .tf_draw_topk_merge = f_merge, .tf_grammar_mask = f_mask, .shard_sample = shard_sample, .topk_exchange = topk_exchange, .vocab = vocab, .rows = rows, .full = full, .pack = pack, .rule = r, .meta = meta, .tok = tok, .prob = prob };
+     }
+ 
+     pub fn deinit(s: *Sampler) void {
+@@ -191,6 +208,66 @@ pub const Sampler = struct {
+         }
+     }
+ 
++    /// TP-sharded bounded top_k: each rank selects its local top k candidates and every rank draws from the union of
++    /// 8 B candidates (bit-exact vs tf_draw / tf_draw_rows for bounded top_k rules).
++    /// `rules[r].top_k` must be 1..k for every row, `k` * world within sample.cu's candidate table.
++    pub fn drawShardTopK(
++        s: *Sampler,
++        stream: cuda.Stream,
++        exchange: Exchange,
++        world: usize,
++        rank: usize,
++        logits: u64,
++        stride: usize,
++        n_real: usize,
++        col_lo: usize,
++        rows: usize,
++        rules: []const Rule,
++        metas: []const i32,
++        own_rule: bool,
++        k: usize,
++        out: []u32,
++    ) !void {
++        std.debug.assert(rows <= s.rows and out.len >= rows and world >= 1 and world <= 16);
++        std.debug.assert(k > 0 and k * world <= candidate_capacity);
++        const slab = rows * k * @sizeOf(Cand);
++        std.debug.assert(world * slab <= s.pack.len);
++        const mine = s.pack.ptr + rank * slab;
++        if (own_rule) {
++            try s.rule.uploadAsync(0, std.mem.sliceAsBytes(rules[0..rows]), stream.handle);
++            try s.meta.uploadAsync(0, std.mem.sliceAsBytes(metas[0..rows]), stream.handle);
++        } else {
++            try s.rule.uploadAsync(0, std.mem.asBytes(&rules[0]), stream.handle);
++            try s.meta.uploadAsync(0, std.mem.asBytes(&metas[0]), stream.handle);
++        }
++        var local: cuda.Args = .{};
++        local.add(logits);
++        local.add(@as(u32, @intCast(stride)));
++        local.add(@as(u32, @intCast(n_real)));
++        local.add(@as(u32, @intCast(col_lo)));
++        local.add(s.rule.ptr);
++        local.add(@as(i32, @intFromBool(own_rule)));
++        local.add(@as(u32, @intCast(k)));
++        local.add(mine);
++        try cuda.launch.launch(s.tf_draw_shard_topk, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &local);
++        switch (exchange) {
++            .local => {},
++            .nccl => |x| if (x.group) |g| try g.allGather(stream, mine, s.pack.ptr, slab) else try x.lib.check(x.lib.api.ncclAllGather(mine, s.pack.ptr, slab, .u8, x.comm, stream.handle), "ncclAllGather"),
++        }
++        var merge: cuda.Args = .{};
++        merge.add(s.pack.ptr);
++        merge.add(@as(u32, @intCast(world)));
++        merge.add(@as(u32, @intCast(rows)));
++        merge.add(@as(u32, @intCast(k)));
++        merge.add(s.rule.ptr);
++        merge.add(s.meta.ptr);
++        merge.add(@as(i32, @intFromBool(own_rule)));
++        merge.add(s.tok.ptr);
++        try cuda.launch.launch(s.tf_draw_topk_merge, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &merge);
++        try stream.synchronize();
++        try s.tok.download(0, std.mem.sliceAsBytes(out[0..rows]));
++    }
++
+     /// Gather every rank's columns of `rows` rows into `full` across all ranks.
+     pub fn gatherFull(s: *Sampler, stream: cuda.Stream, exchange: Exchange, spans: []const Span, rank: usize, rows: usize) !void {
+         std.debug.assert(rows <= s.rows);
+@@ -276,3 +353,14 @@ test "sampler: temperature 0 is greedy, a sampled rule keeps its settings" {
+     try std.testing.expectEqual(@as(u32, 20), r.top_k);
+     try std.testing.expectEqual(@as(?Sampling, null), check(.{ .seed = 0, .temperature = 0 }));
+ }
++
++test "sampler: the candidate exchange takes a bounded top_k with no nucleus or min_p cut" {
++    const near = lanes.gpu_rule.near; // a request's near window, which isBoundedTopK does not read
++    const k40: Rule = .{ .seed = 7, .inv_t = 1.0, .top_p = 1.0, .near = near, .min_log = -std.math.inf(f32), .top_k = 40 };
++    try std.testing.expect(isBoundedTopK(k40));
++    try std.testing.expect(isBoundedTopK(.{ .seed = 0, .inv_t = 0.5, .top_p = 0.0, .near = near, .min_log = -1.0e20, .top_k = 40 }));
++    // unrestricted nucleus (the full path keeps it), a nucleus cut, and a min_p cut are all outside the gate
++    try std.testing.expect(!isBoundedTopK(.{ .seed = 0, .inv_t = 1.0, .top_p = 1.0, .near = near, .min_log = -std.math.inf(f32), .top_k = 0 }));
++    try std.testing.expect(!isBoundedTopK(.{ .seed = 0, .inv_t = 1.0, .top_p = 0.95, .near = near, .min_log = -std.math.inf(f32), .top_k = 40 }));
++    try std.testing.expect(!isBoundedTopK(.{ .seed = 0, .inv_t = 1.0, .top_p = 1.0, .near = near, .min_log = -4.6, .top_k = 40 }));
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 078b7a6..f9a3dc6 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -198,6 +198,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_ENCODE_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark encodeBatch in a CUDA graph keyed by (B, local_nc, global_nc_bucket) via EncodeMeta; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_COUPLED_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: apply the target's keyed Gumbel-max sampling noise inside DSpark tf_ink2s_vocab8_pick for unfiltered sampled streams; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_SHARED_STREAMS", .scope = .inkling2, .kind = .u32, .max = 16, .forms = "a whole stream count from 0 to 16 (the streams one shared decode forward admits, sizing its rollback history, both full-vocabulary sampling buffers and its logits rows to that many eight-row windows; unset or 0 is 16, today's buffers)" },
++    .{ .name = "TF_INKLING2_TOPK_EXCHANGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a bounded top_k row with no nucleus or min_p cut selects each rank's local top k, all-gathers the 8 B (key, token id) candidates and draws on the union, instead of gathering 201 KB of bf16 logits a row a rank; the cuts read only those candidates, so the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_BATCH_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: batch all sampled streams in verifyShared into one gather, one tf_draw_rows launch and one sync; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_SHARD_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: run unfiltered keyed Gumbel-max sampling locally per TP shard and all-gather 16 B/row winners instead of 201 KB/row logits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_STRAY_CALLS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rescue stray tool-call blocks on requests with no tools into fenced code or noted text in content; unset or blank is 1)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba1..383ab67 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -141,6 +141,7 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_TOPK_EXCHANGE", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },
