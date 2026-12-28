@@ -1,0 +1,74 @@
+From 8d43c07c08ad60c2096524f5df2dae0950f93384 Mon Sep 17 00:00:00 2001
+From: volfco <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 08:14:25 -0800
+Subject: [PATCH] 0148 inkling2: Stream EXL3 trellis loads and share the
+ Hadamard sign per lane
+
+---
+ zig/kernels/cuda/common/cp_async.cuh | 24 ++++++++++++++++++++++++
+ zig/kernels/cuda/exl3_decode.cuh     |  8 +++++---
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/common/cp_async.cuh b/zig/kernels/cuda/common/cp_async.cuh
+index 39d0be6..9690188 100644
+--- a/zig/kernels/cuda/common/cp_async.cuh
++++ b/zig/kernels/cuda/common/cp_async.cuh
+@@ -63,4 +63,28 @@ __device__ __forceinline__ uint32_t ld_nc32(const void* p) {
+ }
+
++// Non-volatile L2 cache-hint policy helpers (sm_90+/sm_121): nvcc hoists policy setup out of inner K-loops.
++__device__ __forceinline__ uint64_t ld_nc_evict_pol() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t p;
++    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
++    return p;
++#else
++    return 0ull;
++#endif
++}
++
++__device__ __forceinline__ uint32_t ld_nc_evict_first32(const uint32_t* p) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    const uint64_t pol = ld_nc_evict_pol();
++    uint32_t r;
++    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;\n"
++                 : "=r"(r)
++                 : "l"(p), "l"(pol));
++    return r;
++#else
++    return ld_nc32(p);
++#endif
++}
++
+ #endif
+
+diff --git a/zig/kernels/cuda/exl3_decode.cuh b/zig/kernels/cuda/exl3_decode.cuh
+index 031c444..7fb1465 100644
+--- a/zig/kernels/cuda/exl3_decode.cuh
++++ b/zig/kernels/cuda/exl3_decode.cuh
+@@ -6,4 +6,5 @@
+ #include <cstdint>
+ #include <cuda_fp16.h>
++#include "common/cp_async.cuh"
+ #include "common/qmm_frag.cuh"
+
+@@ -53,6 +54,6 @@ __device__ __forceinline__ void load_lane_words(const uint32_t* tile, int lane,
+ }
+
+-// The weight stream is read once, so do not allocate L1 for it: same value as __ldg, cache policy only.
+-__device__ __forceinline__ uint32_t ldg_stream_u32(const uint32_t* p) { return tf_common::ld_nc32(p); }
++// The weight stream is read once, so do not allocate L1 and hint L2::evict_first (sm_90+): same value as __ldg, cache policy only.
++__device__ __forceinline__ uint32_t ldg_stream_u32(const uint32_t* p) { return tf_common::ld_nc_evict_first32(p); }
+
+ // The same from global memory through the read-only cache.
+@@ -145,8 +146,9 @@ __device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
+ #pragma unroll
+     for (int m = 1; m < 32; m <<= 1) {
++        const uint32_t sgn = (lane & m) ? 0x80000000u : 0u;
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const float o = __shfl_xor_sync(0xffffffffu, v[j], m);
+-            v[j] = (lane & m) ? o - v[j] : v[j] + o;
++            v[j] = o + __uint_as_float(__float_as_uint(v[j]) ^ sgn);
+         }
+     }
