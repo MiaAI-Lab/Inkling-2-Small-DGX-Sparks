@@ -1,0 +1,166 @@
+From 9b4db60a0fe712d79f140a5b4e5ab8e35237fc9f Mon Sep 17 00:00:00 2001
+From: colum <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:56:53 -0800
+Subject: [PATCH] 0121 inkling2: Read the next checkpoint layer in parallel
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Adapted from aleka07’s read-ahead work in MiaAI-Lab/Inkling-2-Small-DGX-Sparks#27.
+Read the next layer while loading the current one, prefetch
+the tail beside the final layer and keep the engine default at zero readers.
+---
+ zig/src/families/inkling2/pack_weights.zig | 95 ++++++++++++++++++++++
+ zig/src/platform/environment.zig           |  1 +
+ zig/src/platform/environment_test.zig      |  2 +
+ 3 files changed, 98 insertions(+)
+
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 185843c..549dc3f 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -408,6 +408,76 @@ const Loader = struct {
+     }
+ };
+ 
++fn beginLayerPrefetch(ck: *const core.Checkpoint, i: usize, count: usize) !core.checkpoint_read_ahead.Scope {
++    if (count == 0) return .{};
++    var buf: [160]u8 = undefined;
++    return core.checkpoint_read_ahead.checkpoint(ck, try std.fmt.bufPrint(&buf, prefix ++ "layers.{d}.", .{i}), count);
++}
++
++fn lowerRange(_: void, x: [2]u64, y: [2]u64) bool {
++    return x[0] < y[0];
++}
++
++fn appendMergedSpans(gpa: std.mem.Allocator, out: *std.ArrayList(core.checkpoint_read_ahead.Span), path: [*:0]const u8, ranges: [][2]u64) !void {
++    const chunk = core.checkpoint_read_ahead.chunk;
++    std.mem.sort([2]u64, ranges, {}, lowerRange);
++    var k: usize = 0;
++    while (k < ranges.len) {
++        var lo, var hi = ranges[k];
++        k += 1;
++        while (k < ranges.len and ranges[k][0] <= hi) : (k += 1) hi = @max(hi, ranges[k][1]);
++        while (lo < hi) : (lo = @min(lo + chunk, hi)) try out.append(gpa, .{ .path = path, .lo = lo, .hi = @min(lo + chunk, hi) });
++    }
++}
++
++/// Prefetch tail tensors (`embed`, `unembed`, `norm`, `output_query`) and optional `mtp.safetensors` alongside the last layer.
++fn beginTailPrefetch(gpa: std.mem.Allocator, io: std.Io, ck: *const core.Checkpoint, dir: []const u8, count: usize) !core.checkpoint_read_ahead.Scope {
++    if (count == 0) return .{};
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    errdefer arena.deinit();
++    var out: std.ArrayList(core.checkpoint_read_ahead.Span) = .empty;
++    errdefer out.deinit(gpa);
++    var ranges: std.ArrayList([2]u64) = .empty;
++    defer ranges.deinit(gpa);
++    const tail_prefixes = [_][]const u8{
++        prefix ++ "embed",
++        prefix ++ "unembed",
++        prefix ++ "norm.",
++        prefix ++ "attn_res.output_query",
++    };
++    for (ck.files.items) |*f| {
++        if (f.map.section == null) continue;
++        ranges.clearRetainingCapacity();
++        var it = f.names.iterator();
++        while (it.next()) |e| {
++            const name = e.key_ptr.*;
++            for (tail_prefixes) |tp| if (std.mem.startsWith(u8, name, tp)) {
++                try ranges.append(gpa, .{ f.data + e.value_ptr.begin, f.data + e.value_ptr.end });
++                break;
++            };
++        }
++        try appendMergedSpans(gpa, &out, f.path, ranges.items);
++    }
++    // Pre-warm sibling mtp.safetensors if present so DSpark opens immediately from page cache.
++    const mtp_path = try std.fmt.allocPrintSentinel(arena.allocator(), "{s}/mtp.safetensors", .{dir}, 0);
++    if (std.Io.Dir.cwd().statFile(io, mtp_path, .{})) |st| {
++        const chunk = core.checkpoint_read_ahead.chunk;
++        var lo: u64 = 0;
++        while (lo < st.size) : (lo = @min(lo + chunk, st.size)) {
++            try out.append(gpa, .{ .path = mtp_path.ptr, .lo = lo, .hi = @min(lo + chunk, st.size) });
++        }
++    } else |_| {}
++    const owned = try out.toOwnedSlice(gpa);
++    const reader = try core.checkpoint_read_ahead.start(gpa, io, owned, count);
++    return .{ .reader = reader, .arena = arena };
++}
++
++/// TF_INKLING2_LOAD_PREFETCH (default 0, off): layer read-ahead reader threads; TF_LOAD_PREFETCH wins when set.
++fn loadPrefetchReaders() !usize {
++    if (std.c.getenv("TF_LOAD_PREFETCH") != null) return core.checkpoint_read_ahead.readers();
++    return if (try @import("sys").environment.read(?u32, "TF_INKLING2_LOAD_PREFETCH", null)) |n| @intCast(n) else 0;
++}
++
+ /// The rank's weights of `layers`, the embedding whole, its vocabulary's head rows.
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *cuda.exl3.Dense, stream: cuda.Stream, dir: []const u8, c: cfg.Config, rank: usize, world: usize, f8: Fp8Load) !Weights {
+     const book: ?exl3.Codebook = blk: {
+@@ -444,13 +514,32 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     const u = w.units();
+     w.share = try shard.Share.ofUnits(&c, padded, u[0], u[1], rank, world);
+     errdefer w.deinit();
++    const readers = try loadPrefetchReaders();
++    // Hold page-cache DONTNEED advice while the read-ahead readers are still filling it.
++    var prefetch_hold = core.checkpoint.cache.Load.begin(io, readers > 0);
++    defer prefetch_hold.deinit();
+     var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
+     w.layers = try gpa.alloc(Layer, c.layers);
++    var ahead: u64 = 0;
++    var cur: core.checkpoint_read_ahead.Scope = if (w.layers.len > 0) try beginLayerPrefetch(&ck, 0, readers) else .{};
++    defer cur.deinit();
+     for (w.layers, 0..) |*l, i| {
++        ahead += try cur.check();
++        cur.deinit();
++        var next: core.checkpoint_read_ahead.Scope = if (i + 1 < w.layers.len)
++            try beginLayerPrefetch(&ck, i + 1, readers)
++        else
++            try beginTailPrefetch(gpa, io, &ck, dir, readers);
++        errdefer next.deinit();
+         l.* = try L.layer(@intCast(i));
+         if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+         ck.release(); // the pages read so far, before they crowd the device's allocations
++        cur = next;
+     }
++    ahead += try cur.check();
++    cur.deinit();
++    prefetch_hold.finish();
++    if (readers > 0) std.log.info("inkling2: {d} readers read {d:.1} GiB ahead of the loader", .{ readers, @as(f64, @floatFromInt(ahead)) / (1 << 30) });
+     w.embed = try L.put((try L.expect("embed.weight", .{}, .bf16, &.{ c.vocab, c.hidden })).bytes);
+     w.embed_norm = try L.vector("embed_norm.weight", .{}, .bf16, c.hidden);
+     w.norm = try L.vector("norm.weight", .{}, .bf16, c.hidden);
+@@ -466,3 +555,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     try stream.synchronize();
+     return w;
+ }
++
++test "pack_weights: beginLayerPrefetch returns an empty scope at a reader count of 0" {
++    var s0 = try beginLayerPrefetch(undefined, 0, 0);
++    defer s0.deinit();
++    try std.testing.expectEqual(@as(u64, 0), try s0.check());
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ff895fb..e0f919b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -228,6 +228,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_LOAD_PREFETCH", .scope = .inkling2, .kind = .u32, .min = 0, .max = 16, .forms = "0 to 16 reader threads that read each layer's and the tail's shards into page cache one layer ahead of Inkling 2's loader when TF_LOAD_PREFETCH is unset (the same bytes, no weight changes); unset or blank is 0" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },
+     .{ .name = "TF_INKLING2_SHARED_UNLATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark shared rounds: a stream granted drafts whose next hold prices to none is recorded as granted none, so plain_guard's probe re-prices it after TF_INKLING2_PLAIN_WAIT rounds instead of the stale grant keeping it plain; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba1..117d781 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -124,6 +124,8 @@ const valid = [_]Case{
+     .{ .name = "TF_QMMF_HALF_BN", .raw = "0", .n = 0 },
+     .{ .name = "TF_QMMF_HALF_BN", .raw = "1", .n = 1 },
+     .{ .name = "TF_HY4_MEM_FLOOR_GIB", .raw = "10", .n = 10 },
++    .{ .name = "TF_INKLING2_LOAD_PREFETCH", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_LOAD_PREFETCH", .raw = "16", .n = 16 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "0", .n = 0 },
+     .{ .name = "TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS", .raw = "1", .n = 1 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
