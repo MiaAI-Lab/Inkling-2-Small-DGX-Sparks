@@ -1,0 +1,159 @@
+From fb3ffe4c27f3af4696652553706b826650fdf883 Mon Sep 17 00:00:00 2001
+From: volfco <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 08:14:25 -0800
+Subject: [PATCH] 0149 inkling2: Opt in to bounded L2 prefetch for routed EXL3
+ experts
+
+---
+ zig/kernels/cuda/inkling2/ops.cu      | 31 +++++++++++++++++++++++++++
+ zig/src/families/inkling2/forward.zig |  4 ++++
+ zig/src/families/inkling2/ops.zig     | 31 +++++++++++++++++++++++++++
+ zig/src/platform/environment.zig      |  1 +
+ zig/src/platform/environment_test.zig | 10 +++++++++
+ 5 files changed, 77 insertions(+)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index e4fba0b..fb58a4d 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1119,4 +1119,35 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch(const char
+ }
+
++// Assign expert IDs to blocks deterministically, including when a batch repeats a pick.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch_experts(
++    const int* pick, int count, const uint64_t* gate, const uint64_t* up, int bytes, int experts) {
++    __shared__ unsigned seen[16];
++    if (threadIdx.x < 16) seen[threadIdx.x] = 0;
++    __syncthreads();
++    for (int i = threadIdx.x; i < count; i += blockDim.x) {
++        const int e = pick[i];
++        if (e >= 0 && e < experts) atomicOr(&seen[e >> 5], 1u << (e & 31));
++    }
++    __syncthreads();
++    for (int e = blockIdx.x; e < experts; e += gridDim.x) {
++        if (!(seen[e >> 5] & (1u << (e & 31)))) continue;
++#pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const uint64_t addr = j ? up[e] : gate[e];
++            if (!addr || (addr & 15u)) continue;
++            const char* p = reinterpret_cast<const char*>(addr);
++#if __CUDA_ARCH__ >= 900
++            for (int at = threadIdx.x * 16384; at < bytes; at += blockDim.x * 16384) {
++                const unsigned n = min(16384, bytes - at);
++                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" :: "l"(p + at), "r"(n) : "memory");
++            }
++#else
++            for (int at = threadIdx.x * 128; at < bytes; at += blockDim.x * 128)
++                asm volatile("prefetch.global.L2 [%0];\n" :: "l"(p + at));
++#endif
++        }
++    }
++}
++
+ // TF_INKLING2_MIX_PRE: a completed block's mix inputs once, when the block is made. A finished block never changes, so
+ // each row's reciprocal RMS and its dots with every later mix query (the boundary layer's MLP mix, each later layer's
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 69e4b55..43394f6 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1467,4 +1467,8 @@ pub const Forward = struct {
+                 try ops.freeRide(k, s, b.pick, b.wts, n, c.experts, c.topk);
+             }
++            if (f.decode and k.expert_prefetch != null) switch (l.experts) {
++                .exl3 => |ex| try ops.prefetchExperts(k, s, b.pick, n * c.topk, ex.layer),
++                else => {},
++            };
+             const out = f.slot(b.moe, n);
+             // TF_INKLING2_MOE_PIPE: one tiled experts call leaves its slot combine to pipedReduce
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index e164137..0d6772b 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -122,4 +122,6 @@ pub const Kernels = struct {
+     sum_round: cuda.Function,
+     join_cols: cuda.Function,
++    expert_prefetch: ?cuda.Function = null,
++    expert_kib: u32 = 0,
+     l2_prefetch: cuda.Function, // tf_ink2_l2_prefetch: TF_INKLING2_L2_PREFETCH's bulk L2 prefetch of a static weight
+     /// TF_INKLING2_PDL (Modules.load sets it): mix, rowdot, q8dot, route and conv launch dependent (ops.cu waits first).
+@@ -132,4 +134,5 @@ pub const Kernels = struct {
+         var rows_mod = try cuda.Module.load(d, cuda.kernels.inkling2_rows);
+         errdefer rows_mod.unload();
++        const kib = try @import("sys").environment.read(u32, "TF_INKLING2_L2_PREFETCH_EXPERTS_KB", 0);
+         return .{
+             .mod = mod,
+@@ -203,4 +206,6 @@ pub const Kernels = struct {
+             .sum_round = try mod.function("tf_ink2_sum_round_bf16"),
+             .join_cols = try mod.function("tf_ink2_join_cols_bf16"),
++            .expert_kib = kib,
++            .expert_prefetch = if (kib == 0) null else try mod.function("tf_ink2_l2_prefetch_experts"),
+             .l2_prefetch = try mod.function("tf_ink2_l2_prefetch"),
+         };
+@@ -603,4 +608,30 @@ pub fn l2Prefetch(k: *const Kernels, s: cuda.Stream, ptr: u64, bytes: usize) !vo
+ }
+
++// Every admitted trellis uses at least one bit per weight, including mixed-width shards.
++fn expertBytes(kib: u32, dims: usize, width: usize) usize {
++    return @min(@as(usize, kib) * 1024, dims * width / 8) & ~@as(usize, 15);
++}
++
++test "routed prefetch stays within one local projection even at minimum bit width" {
++    try std.testing.expectEqual(0, expertBytes(0, 4608, 1024));
++    try std.testing.expectEqual(65536, expertBytes(64, 4608, 1024));
++    try std.testing.expectEqual(147456, expertBytes(1024, 4608, 256));
++    try std.testing.expectEqual(16, expertBytes(1, 16, 15));
++}
++
++pub fn prefetchExperts(k: *const Kernels, s: cuda.Stream, pick: u64, count: usize, layer: cuda.exl3_experts.Layer) !void {
++    const func = k.expert_prefetch orelse return;
++    const bytes = expertBytes(k.expert_kib, layer.dims, layer.width);
++    if (bytes == 0 or count == 0 or layer.experts == 0 or layer.experts > 512) return;
++    var a: cuda.Args = .{};
++    a.add(pick);
++    a.add(int(count));
++    a.add(layer.gate);
++    a.add(layer.up);
++    a.add(int(bytes));
++    a.add(int(layer.experts));
++    try go(func, s, .{ .x = @intCast(@min(8, count, layer.experts)) }, 256, &a);
++}
++
+ /// tanh(x / cap) * cap over `n` fp32 logits in place.
+ pub fn softcap(k: *const Kernels, s: cuda.Stream, x: u64, n: usize, cap: f32) !void {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ff895fb..65f2674 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -259,4 +259,5 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_EXPERTS_KB", .scope = .inkling2, .kind = .u32, .max = 1024, .forms = "0 to 1024 KiB per gate and up projection for each selected EXL3 expert during decode, capped to the minimum local trellis size (0 or unset disables prefetch)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba1..0dac4a1 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -129,4 +129,5 @@ const valid = [_]Case{
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "0", .n = 0 },
+     .{ .name = "TF_PROMPT_INTERMEDIATE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_EXPERTS_KB", .raw = "64", .n = 64 },
+     .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .raw = "0", .n = 0 },
+     .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .raw = "1", .n = 1 },
+@@ -334,4 +335,5 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
+         .{ "TF_Q35_GROUP_PROJ", "2" },                 .{ "TF_Q35_GROUP_PROJ", "on" },
+         .{ "TF_QMMF_HALF_BN", "2" },                   .{ "TF_QMMF_HALF_BN", "on" },
++        .{ "TF_INKLING2_L2_PREFETCH_EXPERTS_KB", "1025" },
+         .{ "TF_MINIMAX_GRAPHS", "2" },                 .{ "TF_MINIMAX_GRAPHS", "on" },
+         .{ "TF_MTP_TREES", "yes" },                    .{ "TF_MTP_BATCH", "off" },
+@@ -598,2 +600,10 @@ test "environment: Qwen host GiB cap is strict, bounded and blank as unset" {
+     for ([_][]const u8{ "0", "-1", "bad", "1.5", "17179869184" }) |raw| try t.expectError(error.InvalidEnvironment, e.value(u64, name, raw, 0));
+ }
++
++test "routed expert prefetch is opt-in and rejects oversized requests" {
++    const name = "TF_INKLING2_L2_PREFETCH_EXPERTS_KB";
++    try t.expectEqual(@as(?u64, null), try e.parse(name, null));
++    try t.expectEqual(@as(?u64, 0), try e.parse(name, "0"));
++    try t.expectEqual(@as(?u64, 1024), try e.parse(name, "1024"));
++    try t.expectError(error.InvalidEnvironment, e.parse(name, "1025"));
++}
