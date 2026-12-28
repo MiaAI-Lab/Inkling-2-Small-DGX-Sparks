@@ -167,6 +167,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `VISION_MAX_IMAGES` | *(engine default: `4`)* | Max images / PDF pages per request (`--vision-max-images`; raise if a client hits `400 a request may hold at most 4 images`) |
+| `TF_INKLING2_VISION_SCRATCH_GROW` | `0` | Set to `1` to allocate vision scratch and per-slot image rows on demand (patch `0133`). Each buffer keeps its high-water size. Admission still budgets for the configured image cap. |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
 
