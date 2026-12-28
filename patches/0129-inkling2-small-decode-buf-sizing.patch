@@ -1,0 +1,126 @@
+From ebdec62f6fe370c394cb432a27bc21353b9a27a4 Mon Sep 17 00:00:00 2001
+From: colum <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:56:53 -0800
+Subject: [PATCH] 0129 inkling2: Size shared decode buffers for the configured
+ stream limit
+
+Bound shared forwards and rollback, logits and sampling buffers by the same
+stream count. Four streams need 32 rows at a verify width of eight.
+---
+ zig/src/families/inkling2/engine.zig | 37 ++++++++++++++++++++++++----
+ zig/src/families/inkling2/lanes.zig  |  5 ++--
+ zig/src/platform/environment.zig     |  1 +
+ 3 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 708752f..6faaa2d 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -33,4 +33,10 @@ fn promptParts(c: *const cfg.Config, capacity: usize) usize {
+ }
+ 
++/// The streams one shared decode forward admits (TF_INKLING2_SHARED_STREAMS): `max_shared` unset or 0, clamped to
++/// `max_shared`. Its rows are that many `window_rows` windows and the decode buffers are sized to them.
++fn sharedLimit(configured: u32) usize {
++    return if (configured == 0) max_shared else @min(@as(usize, configured), max_shared);
++}
++
+ /// Rank 0's own word on its request (cancelled or not); the other ranks have none and hear rank 0's.
+ pub const Cancel = struct { ptr: ?*anyopaque, check: *const fn (?*anyopaque) bool };
+@@ -110,4 +116,6 @@ pub const Engine = struct {
+     tail_merge: bool = false, // TF_INKLING2_TAIL_MERGE: no last pass under the tiled expert kernels' rows (tailAt)
+     batch_sample: bool = true, // TF_INKLING2_BATCH_SAMPLE: batch all sampled streams in verifyShared into one gather/draw/sync
++    stream_limit: usize = max_shared, // streams one shared decode forward admits (TF_INKLING2_SHARED_STREAMS)
++    decode_rows: usize = shared_rows, // its rows at most (stream_limit * window_rows): the decode buffers' rows
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, rank: usize, world: usize, o: Options) !*Engine {
+@@ -121,4 +129,7 @@ pub const Engine = struct {
+         const env = @import("sys").environment;
+         e.batch_sample = try env.read(bool, "TF_INKLING2_BATCH_SAMPLE", true);
++        e.stream_limit = sharedLimit(try env.read(u32, "TF_INKLING2_SHARED_STREAMS", 0));
++        e.decode_rows = e.stream_limit * window_rows;
++        if (e.stream_limit != max_shared) std.log.info("inkling2: TF_INKLING2_SHARED_STREAMS={d}: a shared decode forward admits {d} streams ({d} rows), its rollback history, both sampling buffers and its logits rows sized to {d} rows", .{ e.stream_limit, e.stream_limit, e.decode_rows, e.decode_rows });
+         const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+@@ -148,5 +159,5 @@ pub const Engine = struct {
+         // prompt_rows (a wider call's deep global layers attend in query stripes, forward.stripeRows)
+         e.shape_p = .{ .rows = e.pass_rows, .context = o.capacity, .heads = heads, .kv = kv, .logit_rows = 1, .kv8 = o.kv8, .kv4 = o.kv4 };
+-        e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .ring_rows = e.pass_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
++        e.shape_d = .{ .rows = shared_rows, .context = o.capacity, .heads = heads, .kv = kv, .ring_rows = e.pass_rows, .logit_rows = e.decode_rows, .kv8 = o.kv8, .kv4 = o.kv4 };
+         errdefer {
+             for (e.parts.items) |*b| b.free();
+@@ -159,5 +170,5 @@ pub const Engine = struct {
+         e.bd = try fw.Buffers.init(gpa, d, &e.w, e.shape_d, shared);
+         errdefer e.bd.deinit();
+-        e.hist = .{ .base = 0, .rows = shared_rows, .kvw = kv * c.head_dim, .hidden = c.hidden };
++        e.hist = .{ .base = 0, .rows = e.decode_rows, .kvw = kv * c.head_dim, .hidden = c.hidden };
+         e.hist_buf = try cuda.DeviceBuffer.alloc(d, @as(usize, c.layers) * e.hist.layerBytes());
+         errdefer e.hist_buf.free();
+@@ -202,5 +213,5 @@ pub const Engine = struct {
+         e.picks_host = try gpa.alloc(u8, world * pickStride(shared_rows));
+         errdefer gpa.free(e.picks_host);
+-        e.smp = try sampler.Sampler.init(d, e.w.padded_vocab, shared_rows);
++        e.smp = try sampler.Sampler.init(d, e.w.padded_vocab, e.decode_rows);
+         errdefer e.smp.deinit();
+         e.spans = try gpa.alloc(shard.Span, world);
+@@ -508,10 +519,10 @@ pub const Engine = struct {
+     pub fn verifyShared(e: *Engine, parts: []const Part, structured: bool) !void {
+         const st = &e.st.?;
+-        if (parts.len == 0 or parts.len > max_shared) return error.WindowTooWide;
++        if (parts.len == 0 or parts.len > e.stream_limit) return error.WindowTooWide;
+         var items: [max_shared]fw.Item = undefined;
+         var ids: [shared_rows]i32 = undefined;
+         var rows: usize = 0;
+         for (parts, 0..) |p, i| {
+-            if (p.ids.len == 0 or p.ids.len > window_rows or rows + p.ids.len > shared_rows) return error.WindowTooWide;
++            if (p.ids.len == 0 or p.ids.len > window_rows or rows + p.ids.len > e.decode_rows) return error.WindowTooWide;
+             for (parts[0..i]) |q| if (q.slot == p.slot) return error.SlotTwice;
+             if (p.slot >= e.seqs.len) return error.Inkling2NoSlot;
+@@ -920,2 +931,18 @@ test "engine: a 4,096-row pass's sliding ring holds the window behind its first
+     try std.testing.expect(d.sliding(&c).ring >= c.window + wide_rows);
+ }
++
++test "engine: the stream limit sizes a shared forward's rows and the four decode buffers (x4 saves 290.4 MiB)" {
++    // unset or 0 keeps today's 16 streams / 128 rows; x4 takes 32 rows; x16 keeps its full 128; none exceed 128
++    try std.testing.expectEqual(@as(usize, 128), sharedLimit(0) * window_rows);
++    try std.testing.expectEqual(@as(usize, 32), sharedLimit(4) * window_rows);
++    try std.testing.expectEqual(@as(usize, 128), sharedLimit(16) * window_rows);
++    try std.testing.expectEqual(@as(usize, 128), sharedLimit(64) * window_rows);
++    // the four buffers' bytes at 128 rows less their bytes at 32 rows: the TP=2 projection
++    const c: cfg.Config = .{};
++    const vocab: usize = c.vocab;
++    const kvw: usize = 4 * c.head_dim;
++    const rows = (sharedLimit(16) - sharedLimit(4)) * window_rows;
++    const hist = fw.Hist{ .base = 0, .rows = rows, .kvw = kvw, .hidden = c.hidden };
++    const saved = @as(usize, c.layers) * hist.layerBytes() + 2 * rows * vocab * 2 + rows * (vocab / 2) * 4;
++    try std.testing.expectEqual(@as(usize, 304_533_504), saved); // 290.4 MiB a rank: 180.0 history + 73.6 sampler + 36.8 logits
++}
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index e25dbe5..0de8daf 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -100,5 +100,4 @@ pub const Lanes = struct {
+     /// several streams' windows in one shared forward.
+     pub fn facts(self: *const Lanes) lanes.Model {
+-        _ = self;
+         const lone = costs.read("TF_INKLING2_LONE_COSTS", &costs.lone);
+         const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
+@@ -119,6 +118,6 @@ pub const Lanes = struct {
+             .plain_share = true, // one-row windows of several streams share a forward
+             .hidden_rows = true,
+-            .batch_rows = engine.shared_rows,
+-            .max_streams = engine.max_shared,
++            .batch_rows = @intCast(self.x.e.decode_rows),
++            .max_streams = @intCast(self.x.e.stream_limit),
+         };
+     }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ff895fb..078b7a6 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -198,4 +198,5 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_ENCODE_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark encodeBatch in a CUDA graph keyed by (B, local_nc, global_nc_bucket) via EncodeMeta; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_COUPLED_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: apply the target's keyed Gumbel-max sampling noise inside DSpark tf_ink2s_vocab8_pick for unfiltered sampled streams; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_SHARED_STREAMS", .scope = .inkling2, .kind = .u32, .max = 16, .forms = "a whole stream count from 0 to 16 (the streams one shared decode forward admits, sizing its rollback history, both full-vocabulary sampling buffers and its logits rows to that many eight-row windows; unset or 0 is 16, today's buffers)" },
+     .{ .name = "TF_INKLING2_BATCH_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: batch all sampled streams in verifyShared into one gather, one tf_draw_rows launch and one sync; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_SHARD_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: run unfiltered keyed Gumbel-max sampling locally per TP shard and all-gather 16 B/row winners instead of 201 KB/row logits; unset or blank is 1)" },
