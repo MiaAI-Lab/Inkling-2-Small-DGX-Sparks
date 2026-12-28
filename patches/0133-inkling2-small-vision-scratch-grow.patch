@@ -1,0 +1,366 @@
+From 463b5f61344987010e10f372f349345850e32fd4 Mon Sep 17 00:00:00 2001
+From: colum <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:56:54 -0800
+Subject: [PATCH] 0133 inkling2: Grow vision scratch and slot rows on demand
+
+Keep admission based on the full image cap. Allocate tower scratch and
+per-slot rows on first use and grow each buffer to its high-water mark.
+---
+ zig/src/families/inkling2/engine.zig   |  13 +--
+ zig/src/families/inkling2/pictures.zig |  34 ++++++--
+ zig/src/families/inkling2/vision.zig   | 106 ++++++++++++++++++-------
+ zig/src/platform/environment.zig       |   1 +
+ zig/src/platform/environment_test.zig  |   1 +
+ 5 files changed, 117 insertions(+), 38 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 708752f..9454d97 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -83,6 +83,7 @@ pub const Engine = struct {
+     vision: ?pictures.Limits = null, // images on (--vision): every rank's rows a slot, rank 0's tower
+     tower: ?*vision.Tower = null,
+     rows: []pictures.Rows = &.{},
++    vision_grow: bool = false, // TF_INKLING2_VISION_SCRATCH_GROW: tower scratch and slot rows made on first use
+     // the transactional verifier: every decode call records its conv inputs (hist); a window wider than one row
+     // backs its slot's conv states up first, so keepRows rolls a cut window back (ops.rewind)
+     hist: fw.Hist = undefined,
+@@ -195,7 +196,8 @@ pub const Engine = struct {
+             for (e.w.layers) |l| for ([_]weights.Linear{ l.attn.k, l.attn.v, l.attn.r }) |x| try e.m.side.dense.reserve(stream, x.exl3);
+         }
+         e.vision = o.vision;
+-        if (o.vision != null and rank == 0) e.tower = try vision.Tower.load(gpa, io, d, dir, c.vision, pictures.picture_tokens);
++        e.vision_grow = try @import("sys").environment.read(bool, "TF_INKLING2_VISION_SCRATCH_GROW", false);
++        if (o.vision != null and rank == 0) e.tower = try vision.Tower.load(gpa, io, d, dir, c.vision, pictures.picture_tokens, e.vision_grow);
+         errdefer if (e.tower) |t| t.deinit();
+         e.picks = try cuda.DeviceBuffer.alloc(d, world * pickStride(shared_rows));
+         errdefer e.picks.free();
+@@ -280,7 +282,7 @@ pub const Engine = struct {
+             e.st.?.deinit();
+             e.st = null;
+         }
+-        if (e.vision) |l| e.rows = try pictures.makeRows(e.gpa, e.d, l, slots, e.c.hidden);
++        if (e.vision) |l| e.rows = try pictures.makeRows(e.gpa, e.d, l, slots, e.c.hidden, e.vision_grow);
+         e.seqs = try e.gpa.alloc(Seq, slots);
+         @memset(e.seqs, .{});
+         e.prompt_logits = try cuda.DeviceBuffer.alloc(e.d, slots * e.w.share.vocab.len() * 4);
+@@ -400,14 +402,15 @@ pub const Engine = struct {
+         const total = try pictures.checkSpans(spans, l);
+         const r = &e.rows[e.slot];
+         r.spans.clearRetainingCapacity();
++        const out = try pictures.ensureRows(r, e.stream, total, e.c.hidden);
+         if (e.tower) |t| {
+             const ps = pics orelse return error.ImagePlaceholders;
+             if (ps.len != spans.len) return error.ImagePlaceholders;
+-            for (ps, spans) |p, sp| try t.encode(e.stream, p, r.buf.ptr + @as(u64, sp.row) * e.c.hidden * 2);
++            for (ps, spans) |p, sp| try t.encode(e.stream, p, out + @as(u64, sp.row) * e.c.hidden * 2);
+         } else if (e.exchange == .local) return error.NoVision;
+         switch (e.exchange) {
+             .local => {},
+-            .nccl => |x| try x.lib.check(x.lib.api.ncclBroadcast(r.buf.ptr, r.buf.ptr, @as(usize, total) * e.c.hidden * 2, .u8, 0, x.comm, e.stream.handle), "ncclBroadcast"),
++            .nccl => |x| try x.lib.check(x.lib.api.ncclBroadcast(out, out, @as(usize, total) * e.c.hidden * 2, .u8, 0, x.comm, e.stream.handle), "ncclBroadcast"),
+         }
+         try r.spans.appendSlice(e.gpa, spans);
+     }
+@@ -458,7 +461,7 @@ pub const Engine = struct {
+             const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
+             var g = f;
+             g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
+-            if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
++            if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.?.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+             e.gen += 1;
+             try g.run(st, &item);
+diff --git a/zig/src/families/inkling2/pictures.zig b/zig/src/families/inkling2/pictures.zig
+index 8634613..8c70da2 100644
+--- a/zig/src/families/inkling2/pictures.zig
++++ b/zig/src/families/inkling2/pictures.zig
+@@ -60,7 +60,7 @@ pub const Prepared = struct { pixels: []f32, gh: u32, gw: u32, tokens: u32, hash
+ 
+ /// One slot's pictures for its prompt pass: their rows (bf16 [tokens][hidden]) and where they go.
+ pub const Rows = struct {
+-    buf: cuda.DeviceBuffer,
++    buf: ?cuda.DeviceBuffer = null, // made with the slot, or at its first use (TF_INKLING2_VISION_SCRATCH_GROW)
+     spans: std.ArrayList(vision.Span) = .empty,
+ };
+ 
+@@ -69,24 +69,39 @@ pub fn slotBytes(l: Limits, hidden: usize) u64 {
+     return @as(u64, l.image_tokens) * hidden * 2;
+ }
+ 
+-/// Every slot's rows buffer, made with the slots.
+-pub fn makeRows(gpa: std.mem.Allocator, d: *const cuda.Driver, l: Limits, slots: usize, hidden: usize) ![]Rows {
++/// Every slot's rows buffer, made with the slots, or on a slot's first use at `lazy` (ensureRows).
++pub fn makeRows(gpa: std.mem.Allocator, d: *const cuda.Driver, l: Limits, slots: usize, hidden: usize, lazy: bool) ![]Rows {
+     const rows = try gpa.alloc(Rows, slots);
+     var made: usize = 0;
+     errdefer {
+-        for (rows[0..made]) |*r| r.buf.free();
++        for (rows[0..made]) |*r| if (r.buf) |*b| b.free();
+         gpa.free(rows);
+     }
+     for (rows) |*r| {
+-        r.* = .{ .buf = try cuda.DeviceBuffer.alloc(d, slotBytes(l, hidden)) };
++        r.* = .{ .buf = if (lazy) null else try cuda.DeviceBuffer.alloc(d, slotBytes(l, hidden)) };
+         made += 1;
+     }
+     return rows;
+ }
+ 
++/// Reuse this slot's high-water allocation. The caller has validated the sum of every image span.
++pub fn ensureRows(r: *Rows, stream: cuda.Stream, tokens: u32, hidden: usize) !u64 {
++    const needed = @as(u64, tokens) * hidden * 2;
++    if (needed == 0) return error.ImagePlaceholders;
++    if (r.buf) |*buf| {
++        if (buf.len >= needed) return buf.ptr;
++        // The previous broadcast or prompt may still read this buffer. Its contents are no longer needed.
++        try stream.synchronize();
++        buf.free();
++        r.buf = null;
++    }
++    r.buf = try cuda.DeviceBuffer.alloc(stream.d, needed);
++    return r.buf.?.ptr;
++}
++
+ pub fn freeRows(gpa: std.mem.Allocator, rows: []Rows) void {
+     for (rows) |*r| {
+-        r.buf.free();
++        if (r.buf) |*b| b.free();
+         r.spans.deinit(gpa);
+     }
+     gpa.free(rows);
+@@ -171,3 +186,10 @@ test "the cap: a picture past 4096 tokens is refused with words naming the limit
+     const c = try @import("shape.zig").parse(std.testing.allocator, @embedFile("fixtures/config.json"));
+     try std.testing.expect(vision.scratchBytes(c.vision, picture_tokens) < 1 << 30);
+ }
++
++test "the grow flag's slots hold no rows buffer until a request carries images" {
++    const rows = try makeRows(std.testing.allocator, undefined, .{ .image_tokens = 64, .max_images = 2 }, 3, 4608, true);
++    defer freeRows(std.testing.allocator, rows);
++    try std.testing.expectEqual(@as(usize, 3), rows.len);
++    for (rows) |r| try std.testing.expect(r.buf == null);
++}
+diff --git a/zig/src/families/inkling2/vision.zig b/zig/src/families/inkling2/vision.zig
+index fb728a0..e9c0820 100644
+--- a/zig/src/families/inkling2/vision.zig
++++ b/zig/src/families/inkling2/vision.zig
+@@ -79,8 +79,10 @@ pub const Tower = struct {
+     k: Kernels,
+     vk: vit.Kernels,
+     fa: vit.Attention,
+-    g: vit.Gemms,
++    g: ?vit.Gemms = null, // made with the first scratch set: its cuBLASLt workspace and plans
+     bufs: std.ArrayList(cuda.DeviceBuffer) = .empty,
++    scratch: std.ArrayList(cuda.DeviceBuffer) = .empty, // the encode's tables, freed and re-made when a bigger picture arrives
++    scratch_tokens: u32 = 0, // the tables' coverage in visual tokens (0: none made)
+     max_tokens: u32,
+     proj_inter: u32, // config.json's projection_hidden_dim
+     hidden: u32, // the decoder's width, config.json's text_hidden_size
+@@ -119,6 +121,16 @@ pub const Tower = struct {
+         return b.ptr;
+     }
+ 
++    /// An encode's table of `n` bytes, beside the weights so deinit frees both lists (its bytes are re-counted
++    /// when a bigger picture replaces the set).
++    fn scratchAlloc(t: *Tower, n: usize) !u64 {
++        var b = try cuda.DeviceBuffer.alloc(t.d, @max(n, 256));
++        errdefer b.free();
++        try t.scratch.append(t.gpa, b);
++        t.bytes += b.len;
++        return b.ptr;
++    }
++
+     fn up(t: *Tower, bytes: []const u8) !u64 {
+         const p = try t.alloc(bytes.len);
+         try t.d.check(t.d.api.cuMemcpyHtoD_v2(p, bytes.ptr, bytes.len), "cuMemcpyHtoD");
+@@ -129,8 +141,9 @@ pub const Tower = struct {
+         return t.up((try ck.expect(name, .bf16, dims)).bytes);
+     }
+ 
+-    /// The tower from the checkpoint at `dir` (its model.visual.* tensors, bf16 as released), scratch for `max_tokens`.
+-    pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, v: config.Vision, max_tokens: u32) !*Tower {
++    /// The tower from the checkpoint at `dir` (its model.visual.* tensors, bf16 as released), scratch for `max_tokens`,
++    /// or no scratch until the first picture at `grow` (TF_INKLING2_VISION_SCRATCH_GROW).
++    pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, v: config.Vision, max_tokens: u32, grow: bool) !*Tower {
+         if (max_tokens == 0) return error.ImageTokens;
+         const t = try gpa.create(Tower);
+         errdefer gpa.destroy(t);
+@@ -140,11 +153,13 @@ pub const Tower = struct {
+         errdefer vk.unload();
+         var fa = try vit.Attention.load(d);
+         errdefer fa.unload();
+-        t.* = .{ .gpa = gpa, .d = d, .k = k, .vk = vk, .fa = fa, .g = try vit.Gemms.init(gpa, d), .max_tokens = max_tokens, .proj_inter = v.proj_hidden, .hidden = v.text_hidden, .eps = v.eps };
++        t.* = .{ .gpa = gpa, .d = d, .k = k, .vk = vk, .fa = fa, .max_tokens = max_tokens, .proj_inter = v.proj_hidden, .hidden = v.text_hidden, .eps = v.eps };
+         errdefer {
+             for (t.bufs.items) |*b| b.free();
+             t.bufs.deinit(gpa);
+-            t.g.deinit();
++            for (t.scratch.items) |*b| b.free();
++            t.scratch.deinit(gpa);
++            if (t.g) |*g| g.deinit();
+         }
+         var ck = try openTower(gpa, io, dir);
+         defer core.checkpoint.cache.close(&ck);
+@@ -188,22 +203,45 @@ pub const Tower = struct {
+             l.fc2_w = try t.get(&ck, try at(&nb, i, "mlp.c_proj.weight"), &.{ width, mlp_inter });
+             l.fc2_b = try t.get(&ck, try at(&nb, i, "mlp.c_proj.bias"), &.{width});
+         }
+-        const P: usize = @as(usize, max_tokens) * image.merge * image.merge;
+-        const R = P + 1;
+-        t.px = try t.alloc(P * image.patch_width * 2);
+-        inline for (.{ "x", "xn", "att", "y" }) |f| @field(t, f) = try t.alloc(R * width * 2);
+-        t.qkv = try t.alloc(R * 3 * width * 2);
+-        t.mid = try t.alloc(R * mlp_inter * 2);
+-        t.acc = try t.alloc(R * mlp_inter * 4);
+-        t.taps = try t.alloc(P * 4 * 4);
+-        t.wts = try t.alloc(P * 4 * 4);
+-        t.cs = try t.alloc(R * image.pairs * 4);
+-        t.sn = try t.alloc(R * image.pairs * 4);
+-        t.p1 = try t.alloc(@as(usize, max_tokens) * t.proj_inter * 2);
++        if (!grow) try t.makeScratch(max_tokens);
+         return t;
+     }
+ 
+-    /// The device bytes load takes for `dir`: the tower's tensors as stored, scratch and workspace for `max_tokens`.
++    /// The encode's tables covering pictures of `tokens` visual tokens, replacing any smaller set: the weights are
++    /// already resident, and only the tables and their GEMMs move (the workspace and plans are made once, with the
++    /// first set).
++    fn makeScratch(t: *Tower, tokens: u32) !void {
++        for (t.scratch.items) |*b| {
++            t.bytes -= b.len;
++            b.free();
++        }
++        t.scratch.clearRetainingCapacity();
++        t.scratch_tokens = 0; // a failed set retries from none rather than reading freed tables
++        errdefer {
++            for (t.scratch.items) |*b| {
++                t.bytes -= b.len;
++                b.free();
++            }
++            t.scratch.clearRetainingCapacity();
++        }
++        if (t.g == null) t.g = try vit.Gemms.init(t.gpa, t.d);
++        const P: usize = @as(usize, tokens) * image.merge * image.merge;
++        const R = P + 1;
++        t.px = try t.scratchAlloc(P * image.patch_width * 2);
++        inline for (.{ "x", "xn", "att", "y" }) |f| @field(t, f) = try t.scratchAlloc(R * width * 2);
++        t.qkv = try t.scratchAlloc(R * 3 * width * 2);
++        t.mid = try t.scratchAlloc(R * mlp_inter * 2);
++        t.acc = try t.scratchAlloc(R * mlp_inter * 4);
++        t.taps = try t.scratchAlloc(P * 4 * 4);
++        t.wts = try t.scratchAlloc(P * 4 * 4);
++        t.cs = try t.scratchAlloc(R * image.pairs * 4);
++        t.sn = try t.scratchAlloc(R * image.pairs * 4);
++        t.p1 = try t.scratchAlloc(@as(usize, tokens) * t.proj_inter * 2);
++        t.scratch_tokens = tokens;
++    }
++
++    /// The device bytes load takes for `dir`: the tower's tensors as stored, scratch and workspace for `max_tokens`
++    /// (the grow flag defers the scratch; admission still prices it here).
+     pub fn bytesFor(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, v: config.Vision, max_tokens: u32) !u64 {
+         var ck = try openTower(gpa, io, dir);
+         defer core.checkpoint.cache.close(&ck);
+@@ -217,7 +255,9 @@ pub const Tower = struct {
+     pub fn deinit(t: *Tower) void {
+         for (t.bufs.items) |*b| b.free();
+         t.bufs.deinit(t.gpa);
+-        t.g.deinit();
++        for (t.scratch.items) |*b| b.free();
++        t.scratch.deinit(t.gpa);
++        if (t.g) |*g| g.deinit();
+         t.fa.unload();
+         t.vk.unload();
+         t.k.unload();
+@@ -260,10 +300,14 @@ pub const Tower = struct {
+     pub fn encodeWith(t: *Tower, s: cuda.Stream, p: image.Prepared, out: u64, rope: bool) !void {
+         try admit(p, t.max_tokens);
+         const T: usize = p.tokens();
++        if (t.scratch_tokens < T) { // grow: the flag's path; never fires once scratch covers the load's cap
++            if (t.scratch.items.len > 0) try s.synchronize(); // the last picture's kernels may still read the tables
++            try t.makeScratch(@intCast(T));
++        }
+         try t.stage(s, p, rope);
+         const P = image.patchCount(p);
+         const R = P + 1;
+-        try t.g.run(s, t.px, t.patch_w, t.y, P, width, image.patch_width, .bf16);
++        try t.g.?.run(s, t.px, t.patch_w, t.y, P, width, image.patch_width, .bf16);
+         var a: cuda.Args = .{};
+         for ([_]u64{ t.y, t.table, t.taps, t.wts, t.cls, t.cls_pos, t.xn }) |v| a.add(v);
+         try go(t.k.embed, s, .{ .x = @intCast(R) }, 256, 0, &a);
+@@ -271,23 +315,23 @@ pub const Tower = struct {
+         for (t.layers[0..@min(t.layers_run, depth)]) |l| try t.layer(s, l, R);
+         if (t.layers_run < depth) return;
+         // the projector: each token's four patch rows (merge order, after the class row) as one 4096-wide row
+-        try t.g.run(s, t.x + width * 2, t.proj_in, t.p1, T, t.proj_inter, merged, .bf16);
++        try t.g.?.run(s, t.x + width * 2, t.proj_in, t.p1, T, t.proj_inter, merged, .bf16);
+         try t.vk.pointwise(s, t.p1, null, t.p1, T * t.proj_inter, .gelu);
+-        try t.g.run(s, t.p1, t.proj_out, out, T, t.hidden, t.proj_inter, .bf16);
++        try t.g.?.run(s, t.p1, t.proj_out, out, T, t.hidden, t.proj_inter, .bf16);
+     }
+ 
+     fn layer(t: *Tower, s: cuda.Stream, l: Layer, R: usize) !void {
+         try t.vk.layerNorm(s, t.x, l.ln1_w, l.ln1_b, t.xn, R, width, t.eps);
+-        try vit.linear(&t.g, &t.vk, s, t.acc, t.xn, l.qkv_w, l.qkv_b, t.qkv, R, 3 * width, width);
++        try vit.linear(&t.g.?, &t.vk, s, t.acc, t.xn, l.qkv_w, l.qkv_b, t.qkv, R, 3 * width, width);
+         var a: cuda.Args = .{};
+         for ([_]u64{ t.qkv, t.cs, t.sn }) |v| a.add(v);
+         try go(t.k.rope, s, .{ .x = @intCast(R) }, 256, 0, &a);
+         try t.fa.full(s, t.qkv, t.att, R, heads, head_dim, 1.0 / @sqrt(@as(f32, head_dim)));
+-        try vit.linear(&t.g, &t.vk, s, t.acc, t.att, l.out_w, l.out_b, t.y, R, width, width);
++        try vit.linear(&t.g.?, &t.vk, s, t.acc, t.att, l.out_w, l.out_b, t.y, R, width, width);
+         try t.vk.pointwiseGamma(s, t.y, t.x, t.x, R * width, .none, l.ls1, width); // torch's `x + gamma * h`
+         try t.vk.layerNorm(s, t.x, l.ln2_w, l.ln2_b, t.xn, R, width, t.eps);
+-        try vit.linearAct(&t.g, &t.vk, s, t.acc, t.xn, l.fc1_w, l.fc1_b, t.mid, R, mlp_inter, width, null, t.mid, .gelu);
+-        try vit.linear(&t.g, &t.vk, s, t.acc, t.mid, l.fc2_w, l.fc2_b, t.y, R, width, mlp_inter);
++        try vit.linearAct(&t.g.?, &t.vk, s, t.acc, t.xn, l.fc1_w, l.fc1_b, t.mid, R, mlp_inter, width, null, t.mid, .gelu);
++        try vit.linear(&t.g.?, &t.vk, s, t.acc, t.mid, l.fc2_w, l.fc2_b, t.y, R, width, mlp_inter);
+         try t.vk.pointwiseGamma(s, t.y, t.x, t.x, R * width, .none, l.ls2, width);
+     }
+ };
+@@ -385,6 +429,14 @@ test "scratch for the default limit stays under 256 MiB" {
+     try std.testing.expect(scratchBytes(testVision(4608), default_tokens) < 256 << 20);
+ }
+ 
++test "the scratch a grow takes: 203 MiB at 1,024 tokens, 714 at the 4,096 cap" {
++    const v = testVision(4608);
++    const small = scratchBytes(v, 1024);
++    const big = scratchBytes(v, 4096);
++    try std.testing.expect(small > 202 << 20 and small < 204 << 20);
++    try std.testing.expect(big > 713 << 20 and big < 715 << 20);
++}
++
+ test "the splice copies rows as wide as the config's decoder, Small's 4608 and Mini's 2304" {
+     const sp: Span = .{ .at = 3, .n = 5, .row = 7 };
+     for ([_]u32{ 4608, 2304 }) |h| {
+@@ -412,6 +464,6 @@ test "encode refuses a picture with more tokens than the tower's scratch covers"
+ }
+ 
+ test "a tower with scratch for no image tokens is refused before any device work" {
+-    const got = Tower.load(std.testing.allocator, std.testing.io, undefined, "", testVision(4608), 0);
++    const got = Tower.load(std.testing.allocator, std.testing.io, undefined, "", testVision(4608), 0, false);
+     try std.testing.expectError(error.ImageTokens, got);
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ff895fb..083a82b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -182,6 +182,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_RANK", .scope = .glm, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+     .{ .name = "TF_GLM_WORLD", .scope = .glm, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_RANK", .scope = .minimax_m3, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
++    .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the vision tower's scratch and its cuBLASLt workspace grow to the image being encoded, weights resident, and each slot's image rows take their buffer on first use; a text-only load reserves none of them; the same bits; unset or blank is 0: tower scratch sized at load for 4,096 visual tokens and every slot's rows made with its slot)" },
+     .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0..world-1 (unset with TF_INKLING2_WORLD gives one rank)" },
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba1..6fabaa6 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -136,6 +136,7 @@ const valid = [_]Case{
+     .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .raw = "1", .n = 1 },
+     .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
