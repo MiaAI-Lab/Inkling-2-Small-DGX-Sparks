@@ -1,0 +1,64 @@
+From 325abce30a383c6b9f7990d9abbf96a0bf284014 Mon Sep 17 00:00:00 2001
+From: colum <433045+volfco@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:56:53 -0800
+Subject: [PATCH] 0104 inkling2: Cap the L2 prefetch grid
+
+The engine keeps its eight-block limit when the flag is absent or zero.
+The grid size only affects prefetch hints.
+---
+ zig/src/families/inkling2/ops.zig | 22 ++++++++++++++++++++--
+ zig/src/platform/environment.zig  |  1 +
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index e164137..f837590 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -590,15 +590,33 @@ pub fn rewind(k: *const Kernels, s: cuda.Stream, sites: u64, n_sites: usize, wid
+     try go(k.rewind, s, .{ .x = @intCast((widest + 127) / 128), .y = @intCast(n_sites) }, 128, &a);
+ }
+ 
++var l2_prefetch_max_blocks_cache: ?usize = null;
++
++/// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS, read once per process: unset or 0 is 8, 1..64 is that many, more clamps to 64;
++/// hints only, no numeric change. An unparseable value falls back to 8.
++fn l2PrefetchMaxBlocks() usize {
++    if (l2_prefetch_max_blocks_cache) |v| return v;
++    const v = blk: {
++        const s = std.c.getenv("TF_INKLING2_L2_PREFETCH_MAX_BLOCKS") orelse break :blk @as(usize, 8);
++        const t = std.mem.trim(u8, std.mem.span(s), " \t\r\n");
++        if (t.len == 0) break :blk @as(usize, 8);
++        const n = std.fmt.parseInt(usize, t, 10) catch break :blk @as(usize, 8);
++        break :blk if (n == 0) @as(usize, 8) else @min(n, 64);
++    };
++    l2_prefetch_max_blocks_cache = v;
++    return v;
++}
++
+ /// `bytes` of a static weight at `ptr` into L2 (tf_ink2_l2_prefetch, TF_INKLING2_L2_PREFETCH): a plain launch of 16 KiB
+-/// bulk prefetches a thread, `bytes` rounded down to 16 (hints: no kernel's bits change).
++/// bulk prefetches a thread, `bytes` rounded down to 16 (hints: no kernel's bits change). The grid is capped by
++/// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (unset or 0 is 8).
+ pub fn l2Prefetch(k: *const Kernels, s: cuda.Stream, ptr: u64, bytes: usize) !void {
+     if (bytes < 16 or ptr % 16 != 0) return;
+     var a: cuda.Args = .{};
+     a.add(ptr);
+     a.add(@as(i64, @intCast(bytes)));
+     const threads: usize = 256;
+-    const blocks = @max(1, @min(8, std.math.divCeil(usize, bytes, threads * 16384) catch unreachable));
++    const blocks = @max(1, @min(l2PrefetchMaxBlocks(), std.math.divCeil(usize, bytes, threads * 16384) catch unreachable));
+     try go(k.l2_prefetch, s, .{ .x = @intCast(blocks) }, @intCast(threads), &a);
+ }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ff895fb..f0fbe2b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -260,6 +260,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_MAX_BLOCKS", .scope = .inkling2, .kind = .u32, .forms = "a whole block count from 0 to 4294967295 (hints only, no numeric change; 1 to 64 caps the L2 prefetch launch's grid, more clamps to 64; unset or 0 is 8)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },

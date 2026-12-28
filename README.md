@@ -165,6 +165,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `PARALLEL` | `4` | Concurrent streams sharing the paged global KV pool |
 | `KV_DTYPE` | `int4` | KV cache format: `int4`, `fp8`, or `bf16` |
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
+| `TF_INKLING2_L2_PREFETCH_MAX_BLOCKS` | `8` | Grid cap for L2 prefetch hints (patch `0104`). Try `2` at TP=2 with drafts and L2 prefetch enabled. This setting does not turn on prefetch. |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `VISION_MAX_IMAGES` | *(engine default: `4`)* | Max images / PDF pages per request (`--vision-max-images`; raise if a client hits `400 a request may hold at most 4 images`) |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
